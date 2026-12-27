@@ -11,7 +11,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **Interactive shell** — command history, tab completion, line editing
-* ✅ **UART driver** — PL011 at 115200 baud with blocking/non-blocking I/O
+* ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
 * ✅ **ARM Generic Timer** — 100ms tick, SMP-safe
 * ✅ **EL2 → EL1 transition** — for both primary and secondary cores
@@ -233,7 +233,8 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
-* **Rule** — never sleep, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
+* **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the shell. Until then the shell is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
+* **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
 ### Memory Layout
 

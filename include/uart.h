@@ -18,10 +18,14 @@ void uart_lock(void);
 void uart_unlock(void);
 void uart_lock_abandon(void);       // For a core that is about to halt
 
-// Input functions
-unsigned char uart_getc(void);      // Blocking read
+// Input: an interrupt stores each key in a buffer until a task reads it
+void uart_rx_init(void);            // Call once the scheduler is running
+void uart_handle_irq(void);         // Called from irq_handler_c
+
+// These can only be used by tasks, after uart_rx_init(), and never between
+// uart_lock() and uart_unlock()
+unsigned char uart_getc(void);      // Sleeps until a key arrives
 int uart_getc_nonblock(void);       // Non-blocking read (-1 if no data)
-int uart_has_data(void);            // Check if data available
 
 // Line input with echo
 void uart_gets(char* buffer, int max_len);

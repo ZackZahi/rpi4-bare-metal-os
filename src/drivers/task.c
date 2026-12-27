@@ -316,8 +316,8 @@ void sched_wake(task_t *task) {
     task->state = TASK_READY;
     queue_push(&ready_queue, task);
 
-    // Find an idle core for it. If this core is idle, we are in its timer
-    // interrupt and about to pick a task anyway. If all are busy, the task
+    // Find an idle core for it. If this core is idle, we are in an
+    // interrupt on it and about to pick a task anyway. If all are busy, the task
     // waits for the next core to finish its quantum or block.
     unsigned int self = smp_core_id();
     for (unsigned int i = 0; i < NUM_CORES; i++) {

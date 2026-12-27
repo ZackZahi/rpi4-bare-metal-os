@@ -2,6 +2,7 @@
 
 #include "uart.h"
 #include "smp.h"
+#include "sync.h"
 
 // UART0 memory-mapped registers for Raspberry Pi 4
 #define MMIO_BASE       0xFE000000  // Pi 4 peripheral base
@@ -12,6 +13,7 @@
 #define UART0_FBRD      ((volatile unsigned int*)(MMIO_BASE + 0x00201028))
 #define UART0_LCRH      ((volatile unsigned int*)(MMIO_BASE + 0x0020102C))
 #define UART0_CR        ((volatile unsigned int*)(MMIO_BASE + 0x00201030))
+#define UART0_IMSC      ((volatile unsigned int*)(MMIO_BASE + 0x00201038))
 #define UART0_ICR       ((volatile unsigned int*)(MMIO_BASE + 0x00201044))
 
 // GPIO registers
@@ -21,6 +23,10 @@
 // UART Flag Register bits
 #define UART_FR_RXFE    (1 << 4)    // Receive FIFO empty
 #define UART_FR_TXFF    (1 << 5)    // Transmit FIFO full
+
+// Receive interrupts: the FIFO is half full, or it has data and the line has
+// gone quiet (so a single key press counts too)
+#define UART_RX_INTS    ((1 << 4) | (1 << 6))
 
 // Initialize UART
 void uart_init(void) {
@@ -157,25 +163,65 @@ void uart_put_dec(unsigned long value) {
     uart_unlock();
 }
 
-// Check if data is available to read
-int uart_has_data(void) {
-    return !(*UART0_FR & UART_FR_RXFE);
+// ---- Input ----
+// The interrupt handler moves bytes from the UART's small FIFO to rx_queue.
+// A task that wants a key sleeps in msgq_receive() until there is one.
+//
+// If rx_queue fills up, the handler turns the interrupt off and leaves the
+// rest in the FIFO. Reading a byte makes room, so that turns it on again.
+
+#define RX_QUEUE_SIZE   256
+
+static spinlock_t rx_lock = SPINLOCK_INIT;
+static msgq_t rx_queue;
+static unsigned char rx_buffer[RX_QUEUE_SIZE];
+
+void uart_rx_init(void) {
+    msgq_init(&rx_queue, rx_buffer, 1, RX_QUEUE_SIZE);
+
+    // Collect anything typed during boot, then let interrupts do it
+    unsigned long flags = irq_save();
+    uart_handle_irq();
+    irq_restore(flags);
+    *UART0_IMSC = UART_RX_INTS;
 }
 
-// Read a character (blocking)
+// Emptying the FIFO is also what clears the interrupt. The lock is needed
+// because several cores can get here for the same key, and two of them reading
+// the FIFO at once would mix up the order.
+void uart_handle_irq(void) {
+    spin_lock(&rx_lock);
+    while (!(*UART0_FR & UART_FR_RXFE)) {
+        if (msgq_is_full(&rx_queue)) {
+            *UART0_IMSC = 0;
+            asm volatile("dsb sy" ::: "memory");
+            // Check again: if a task emptied the queue just before we turned
+            // the interrupt off, nobody would turn it back on
+            if (msgq_is_full(&rx_queue)) break;
+            *UART0_IMSC = UART_RX_INTS;
+        }
+        unsigned char c = *UART0_DR & 0xFF;
+        msgq_send_from_irq(&rx_queue, &c);
+    }
+    spin_unlock(&rx_lock);
+}
+
+// Read a character, sleeping until there is one
 unsigned char uart_getc(void) {
-    // Wait until data is available
-    while(*UART0_FR & UART_FR_RXFE) { }
-    return (unsigned char)(*UART0_DR & 0xFF);
+    unsigned char c;
+    msgq_receive(&rx_queue, &c);
+    *UART0_IMSC = UART_RX_INTS;
+    return c;
 }
 
 // Read a character (non-blocking)
 // Returns -1 if no data available
 int uart_getc_nonblock(void) {
-    if(*UART0_FR & UART_FR_RXFE) {
+    unsigned char c;
+    if (!msgq_try_receive(&rx_queue, &c))
         return -1;
-    }
-    return (int)(*UART0_DR & 0xFF);
+    *UART0_IMSC = UART_RX_INTS;
+    return c;
 }
 
 // Read a line of input with echo

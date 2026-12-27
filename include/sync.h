@@ -2,7 +2,8 @@
 //
 // These put a waiting task to sleep, so its core can run something else.
 // Use a spinlock (smp.h) instead only for a few instructions, or in interrupt
-// handlers, which can't sleep. Never use these while holding a spinlock,
+// handlers, which can't sleep (they can use the two msgq functions marked
+// below). Never use these while holding a spinlock,
 // including uart_lock().
 
 #ifndef SYNC_H
@@ -50,5 +51,9 @@ void msgq_send(msgq_t *q, const void *msg);     // Waits while the queue is full
 void msgq_receive(msgq_t *q, void *msg);        // Waits while the queue is empty
 int msgq_try_send(msgq_t *q, const void *msg);  // Returns 1 if sent, 0 if full
 int msgq_try_receive(msgq_t *q, void *msg);     // Returns 1 if received, 0 if empty
+
+// For interrupt handlers. They never wait, and must be called with IRQs off.
+int msgq_send_from_irq(msgq_t *q, const void *msg);  // Returns 1 if sent, 0 if full
+int msgq_is_full(msgq_t *q);
 
 #endif // SYNC_H

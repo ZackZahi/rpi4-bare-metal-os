@@ -29,6 +29,8 @@ unsigned long irq_handler_c(unsigned long sp) {
         // schedule_irq() below
         if (GIC_INT_ID(ack) == GIC_TIMER)
             tick |= timer_handle_irq();
+        else if (GIC_INT_ID(ack) == GIC_UART)
+            uart_handle_irq();
         gic_end_interrupt(ack);
     }
 
@@ -1193,6 +1195,12 @@ void kernel_main(void) {
 
     uart_puts("Waking secondary cores...\n");
     smp_init();
+
+    // Serial input. Any core can handle it, so keys still work if one is busy
+    // printing or has crashed.
+    uart_rx_init();
+    gic_enable_interrupt(GIC_UART);
+    gic_target_all_cores(GIC_UART);
 
     uart_puts("Enabling IRQs...\n");
     asm volatile("msr daifclr, #2");

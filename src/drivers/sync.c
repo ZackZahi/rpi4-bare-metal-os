@@ -171,3 +171,20 @@ int msgq_try_receive(msgq_t *q, void *msg) {
     spin_unlock_irqrestore(&scheduler_lock, flags);
     return ok;
 }
+
+// sched_lock() is for tasks: it complains if IRQs are off, and may switch to
+// another task. An interrupt handler takes the lock directly. The task this
+// wakes runs once the handler is done, or right away on an idle core.
+int msgq_send_from_irq(msgq_t *q, const void *msg) {
+    spin_lock(&scheduler_lock);
+    int ok = send_locked(q, msg);
+    spin_unlock(&scheduler_lock);
+    return ok;
+}
+
+int msgq_is_full(msgq_t *q) {
+    spin_lock(&scheduler_lock);
+    int full = (q->count == q->capacity);
+    spin_unlock(&scheduler_lock);
+    return full;
+}

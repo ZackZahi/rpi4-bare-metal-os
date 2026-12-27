@@ -12,6 +12,10 @@ void gic_init_core(void);
 // Enable a specific interrupt in the GIC
 void gic_enable_interrupt(unsigned int int_id);
 
+// Let any core take a shared interrupt (number 32 and up), not just core 0.
+// Several cores may then run its handler at once, so the handler needs a lock.
+void gic_target_all_cores(unsigned int int_id);
+
 // Enable the physical timer IRQ via ARM Local Peripherals
 void gic_enable_timer_irq(void);              // Core 0 (backward compat)
 void gic_enable_timer_irq_core(unsigned int core_id);  // Any core
@@ -26,6 +30,7 @@ unsigned int gic_get_interrupt(void);
 #define GIC_INT_ID(ack)     ((ack) & 0x3FF)
 #define GIC_SPURIOUS        1020
 #define GIC_TIMER           30      // Each core's own timer
+#define GIC_UART            153     // Serial port (shared interrupt 121 + 32)
 
 // Signal end of interrupt
 void gic_end_interrupt(unsigned int ack);

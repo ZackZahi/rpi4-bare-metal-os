@@ -78,6 +78,12 @@ void gic_enable_interrupt(unsigned int int_id) {
     GICD_ISENABLER[en_reg] = (1 << en_bit);
 }
 
+void gic_target_all_cores(unsigned int int_id) {
+    unsigned int shift = (int_id % 4) * 8;
+    volatile unsigned int *tgt = GICD_ITARGETSR + int_id / 4;
+    *tgt = (*tgt & ~(0xFFu << shift)) | (0x0Fu << shift);
+}
+
 // ---- Per-core timer IRQ via ARM Local Peripherals ----
 
 void gic_enable_timer_irq(void) {
