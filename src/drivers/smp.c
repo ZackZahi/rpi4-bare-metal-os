@@ -72,7 +72,8 @@ void secondary_core_main(unsigned int core_id) {
 
     // The timer interrupt (PPI 30) has a separate enable bit on each core
     gic_init_core();
-    gic_enable_interrupt(30);
+    gic_enable_interrupt(GIC_TIMER);
+    gic_enable_interrupt(GIC_SGI_RESCHEDULE);
     gic_enable_timer_irq_core(core_id);
     timer_init(100);
 

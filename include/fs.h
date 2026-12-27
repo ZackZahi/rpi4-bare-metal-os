@@ -4,6 +4,9 @@
 // Supports directories and files with read/write content.
 //
 // Path format: /dir/subdir/file (absolute paths, '/' as root)
+//
+// Any task can call these, except while holding a spinlock such as
+// uart_lock(): a mutex lets one task at a time into the filesystem.
 
 #ifndef FS_H
 #define FS_H
@@ -36,7 +39,7 @@ void fs_init(void);
 // Navigation
 fs_node_t *fs_get_root(void);
 fs_node_t *fs_get_cwd(void);
-void fs_set_cwd(fs_node_t *dir);
+int fs_chdir(const char *path);                 // Returns 0, or -1 on error
 
 // Path resolution: returns node at path, or 0 if not found
 // Supports absolute (/foo/bar) and relative (foo/bar) paths
@@ -49,7 +52,12 @@ int fs_rmdir(const char *path);                  // Remove empty directory
 // File operations
 fs_node_t *fs_touch(const char *path);           // Create empty file
 fs_node_t *fs_write(const char *path, const char *content);  // Write content
-const char *fs_read(const char *path, unsigned long *size);   // Read content
+
+// Copy a file's content into buf, plus a '\0'. Returns the number of bytes, or
+// an error. A buffer of FS_MAX_DATA + 1 bytes fits any file.
+#define FS_ERR_NOT_FOUND (-1)
+#define FS_ERR_IS_DIR    (-2)
+long fs_read(const char *path, char *buf, unsigned long bufsize);
 int fs_rm(const char *path);                     // Remove file
 
 // Listing

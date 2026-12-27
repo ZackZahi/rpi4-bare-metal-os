@@ -11,9 +11,17 @@
 // vectors.S restores from it and does eret, execution starts at the
 // task's entry point.
 //
+// A task that has to wait (sleep, mutex, message queue) doesn't need an IRQ:
+// it calls sched_switch() in vectors.S, which saves the same trapframe and
+// goes straight to the next task.
+//
 // Multi-core:
 //   - All cores share one ready queue. On its own timer tick, each core puts
-//     its task back in the queue and takes the next one that is ready.
+//     its task back in the queue and takes the next one.
+//   - Waiting tasks are not in the ready queue. When one is woken it goes
+//     back in, and an idle core gets an interrupt to pick it up right away.
+//   - Sleeping tasks are in a list sorted by wake-up time. Every core sets its
+//     timer to the first of those if that comes before its own tick.
 //   - A core with nothing to run switches to its own idle task, which is
 //     never in the queue.
 //   - scheduler_lock protects everything here. task->cpu says which core is
@@ -23,14 +31,24 @@
 #include "uart.h"
 #include "timer.h"
 #include "smp.h"
+#include "gic.h"
 
 // Trapframe size: 34 unsigned longs (x0-x30, ELR, SPSR, padding)
 #define TRAPFRAME_SIZE 34
 
 static task_t task_pool[MAX_TASKS];
 static task_t idle_tasks[NUM_CORES];
-static task_t *ready_queue_head = 0;
+static task_queue_t ready_queue;
+static task_queue_t sleep_list;         // Sorted, first to wake up first
 static unsigned int next_task_id = 0;
+
+// Idle cores already told to look for work, so the next task that wakes up
+// goes to a different one
+static int core_kicked[NUM_CORES];
+
+// In vectors.S: save this task and run the next one. Call with scheduler_lock
+// held and IRQs off. Comes back, maybe on another core, with the lock released.
+void sched_switch(void);
 
 // ---- Current task ----
 // Kept in TPIDR_EL1, a register each core has its own copy of. Reading it is
@@ -48,60 +66,36 @@ task_t *get_current_task(void) {
 
 // ---- Queue helpers ----
 
-static void enqueue_task(task_t *task) {
+// Insert in front of the task at *link (or at the end, if that is 0)
+static void queue_insert(task_queue_t *queue, task_t **link, task_t *task) {
+    task->next = *link;
+    task->queue = queue;
+    *link = task;
+}
+
+static void queue_push(task_queue_t *queue, task_t *task) {
+    task_t **link = &queue->head;
+    while (*link)
+        link = &(*link)->next;
+    queue_insert(queue, link, task);
+}
+
+// Take a task out of whichever queue it is in, if any
+static void queue_remove(task_t *task) {
+    if (!task->queue) return;
+    task_t **link = &task->queue->head;
+    while (*link != task)
+        link = &(*link)->next;
+    *link = task->next;
     task->next = 0;
-    if (!ready_queue_head) {
-        ready_queue_head = task;
-        return;
-    }
-    task_t *t = ready_queue_head;
-    while (t->next)
-        t = t->next;
-    t->next = task;
+    task->queue = 0;
 }
 
-static task_t *dequeue_ready_task(void) {
-    task_t *task = ready_queue_head;
-    task_t *prev = 0;
-
-    while (task) {
-        if (task->state == TASK_BLOCKED &&
-            timer_get_tick_count() >= task->sleep_until) {
-            task->state = TASK_READY;
-        }
-
-        if (task->state == TASK_READY) {
-            if (prev)
-                prev->next = task->next;
-            else
-                ready_queue_head = task->next;
-            task->next = 0;
-            return task;
-        }
-
-        prev = task;
-        task = task->next;
-    }
-    return 0;
-}
-
-// Remove a specific task from the ready queue (used by task_kill)
-static void remove_from_queue(task_t *target) {
-    task_t *task = ready_queue_head;
-    task_t *prev = 0;
-
-    while (task) {
-        if (task == target) {
-            if (prev)
-                prev->next = task->next;
-            else
-                ready_queue_head = task->next;
-            task->next = 0;
-            return;
-        }
-        prev = task;
-        task = task->next;
-    }
+task_t *sched_dequeue(task_queue_t *queue) {
+    task_t *task = queue->head;
+    if (task)
+        queue_remove(task);
+    return task;
 }
 
 // ---- Task exit trampoline ----
@@ -150,8 +144,6 @@ static void init_idle_task(unsigned int core_id) {
     idle->id = 0;
     idle->state = TASK_READY;
     idle->cpu = -1;
-    idle->sleep_until = 0;
-    idle->next = 0;
     strcpy_local(idle->name, "idle");
 }
 
@@ -160,10 +152,11 @@ void scheduler_init(void) {
         task_pool[i].state = TASK_DEAD;
         task_pool[i].cpu = -1;
         task_pool[i].id = 0;
-        task_pool[i].next = 0;
+        task_pool[i].queue = 0;
         task_pool[i].name[0] = '\0';
     }
-    ready_queue_head = 0;
+    ready_queue.head = 0;
+    sleep_list.head = 0;
     next_task_id = 0;
 
     // Adopt current context as task 0 ("shell")
@@ -171,8 +164,6 @@ void scheduler_init(void) {
     shell->id = next_task_id++;
     shell->state = TASK_RUNNING;
     shell->cpu = 0;
-    shell->sleep_until = 0;
-    shell->next = 0;
     strcpy_local(shell->name, "shell");
     shell->sp = 0;
 
@@ -194,7 +185,7 @@ void scheduler_init_core(unsigned int core_id) {
 void task_create(void (*entry_point)(void), const char *name) {
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
 
-    // A dead task's core stays on its stack until that core's next tick
+    // A task killed while running stays on its stack until its core stops it
     task_t *task = 0;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (task_pool[i].state == TASK_DEAD && task_pool[i].cpu < 0) {
@@ -210,17 +201,145 @@ void task_create(void (*entry_point)(void), const char *name) {
 
     task->id = next_task_id++;
     task->state = TASK_READY;
-    task->sleep_until = 0;
-    task->next = 0;
+    task->mutexes_held = 0;
+    task->kill_pending = 0;
     strcpy_local(task->name, name);
 
     init_task_trapframe(task, entry_point);
-    enqueue_task(task);
+    sched_wake(task);
 
     spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
-// Kill a task by ID. Returns 0 on success, -1 if not found.
+// ---- Switching ----
+
+// Leave prev, whose registers are saved at sp, and pick what this core runs
+// next. Call with scheduler_lock held, on this core's IRQ stack: once the
+// lock is released, another core can safely resume prev.
+static unsigned long switch_from(task_t *prev, unsigned long sp) {
+    unsigned int core = smp_core_id();
+    task_t *idle = &idle_tasks[core];
+
+    prev->sp = sp;
+    prev->cpu = -1;
+
+    // Still RUNNING means it could go on, so it gets back in line. BLOCKED
+    // tasks are already in the queue they wait in, and DEAD ones in none.
+    if (prev->state == TASK_RUNNING) {
+        prev->state = TASK_READY;
+        if (prev != idle)
+            queue_push(&ready_queue, prev);
+    }
+
+    task_t *next = sched_dequeue(&ready_queue);
+    if (!next)
+        next = idle;
+
+    next->state = TASK_RUNNING;
+    next->cpu = core;
+    set_current_task(next);
+
+    if (next != prev && next != idle)
+        smp_get_core_info(core)->tasks_run++;
+
+    return next->sp;
+}
+
+// Wake every task whose sleep is over
+static void wake_sleepers(void) {
+    while (sleep_list.head && sleep_list.head->sleep_until <= timer_get_ticks())
+        sched_wake(sched_dequeue(&sleep_list));
+}
+
+// Interrupt this core again when the next sleeping task is due. Whoever puts
+// a task in the sleep list ends up here, so some core is always set for it.
+static void arm_timer(void) {
+    timer_arm(sleep_list.head ? sleep_list.head->sleep_until : 0);
+}
+
+// From an interrupt: a tick, a sleeping task that is due, or another core
+// asking us to look for work
+unsigned long schedule_irq(unsigned long sp, int quantum_over) {
+    unsigned int core = smp_core_id();
+    task_t *prev = get_current_task();
+
+    spin_lock(&scheduler_lock);
+    wake_sleepers();
+    core_kicked[core] = 0;
+
+    // Let a running task finish its quantum, unless it was just killed
+    if (quantum_over || prev == &idle_tasks[core] || prev->state == TASK_DEAD)
+        sp = switch_from(prev, sp);
+
+    arm_timer();
+    spin_unlock(&scheduler_lock);
+    return sp;
+}
+
+// From sched_switch() in vectors.S
+unsigned long sched_switch_c(unsigned long sp) {
+    sp = switch_from(get_current_task(), sp);
+    arm_timer();
+    spin_unlock(&scheduler_lock);
+    return sp;
+}
+
+// ---- Blocking and waking (see task.h) ----
+
+unsigned long sched_lock(const char *what) {
+    unsigned long flags = irq_save();
+    // IRQs already off means the caller holds a spinlock, such as
+    // uart_lock(). Switching tasks now could hang every other core.
+    if (flags & (1 << 7)) {
+        uart_lock();
+        uart_puts("[sched] BUG: ");
+        uart_puts(what);
+        uart_puts(" called while holding a spinlock\n");
+        uart_unlock();
+    }
+    spin_lock(&scheduler_lock);
+    // Another core may have just killed us
+    if (get_current_task()->state == TASK_DEAD)
+        sched_switch();
+    return flags;
+}
+
+void sched_block(task_queue_t *queue, const char *waiting_for) {
+    task_t *self = get_current_task();
+    self->state = TASK_BLOCKED;
+    self->waiting_for = waiting_for;
+    queue_push(queue, self);
+    sched_switch();
+}
+
+void sched_wake(task_t *task) {
+    task->state = TASK_READY;
+    queue_push(&ready_queue, task);
+
+    // Find an idle core for it. If this core is idle, we are in its timer
+    // interrupt and about to pick a task anyway. If all are busy, the task
+    // waits for the next core to finish its quantum or block.
+    unsigned int self = smp_core_id();
+    for (unsigned int i = 0; i < NUM_CORES; i++) {
+        unsigned int core = (self + i) % NUM_CORES;
+        if (idle_tasks[core].cpu < 0 || core_kicked[core] ||
+            !smp_get_core_info(core)->online)
+            continue;
+        core_kicked[core] = 1;
+        if (core != self)
+            gic_send_sgi(core, GIC_SGI_RESCHEDULE);
+        return;
+    }
+}
+
+void sched_die(void) {
+    get_current_task()->state = TASK_DEAD;
+    sched_switch();
+}
+
+// ---- Task calls ----
+
+// Kill a task by ID (see task.h for the return values).
 // Cannot kill the shell (task 0) or the calling task via this API.
 int task_kill(unsigned int task_id) {
     task_t *task = 0;
@@ -239,12 +358,22 @@ int task_kill(unsigned int task_id) {
         return -1;
     }
 
-    remove_from_queue(task);
+    // Dying with a mutex locked would leave everyone else waiting for it, and
+    // what it protects half changed. mutex_unlock() finishes the job.
+    if (task->mutexes_held > 0) {
+        task->kill_pending = 1;
+        spin_unlock_irqrestore(&scheduler_lock, flags);
+        return 1;
+    }
+
+    queue_remove(task);
     task->state = TASK_DEAD;
+    if (task->cpu >= 0)
+        gic_send_sgi(task->cpu, GIC_SGI_RESCHEDULE);
     spin_unlock_irqrestore(&scheduler_lock, flags);
 
-    // If it is running on another core, it stops at that core's next tick.
-    // Wait for that, but not forever: the core may have crashed.
+    // If it is running on another core, that core stops it when it gets the
+    // interrupt. Wait for that, but not forever: the core may have crashed.
     unsigned long start = timer_get_ticks();
     unsigned long limit = timer_get_frequency() / 2;
     while (task->state == TASK_DEAD && task->cpu >= 0 &&
@@ -253,65 +382,38 @@ int task_kill(unsigned int task_id) {
     return 0;
 }
 
-unsigned long schedule_irq(unsigned long old_sp) {
-    unsigned int core = smp_core_id();
-    task_t *idle = &idle_tasks[core];
-    task_t *prev = get_current_task();
-
-    // We are on this core's IRQ stack, so once the lock is released another
-    // core can safely resume prev
-    prev->sp = old_sp;
-    prev->cpu = -1;
-
-    if (prev->state == TASK_RUNNING)
-        prev->state = TASK_READY;
-
-    // Blocked tasks are queued too, so their sleep timers get checked
-    if (prev != idle && prev->state != TASK_DEAD)
-        enqueue_task(prev);
-
-    task_t *next = dequeue_ready_task();
-    if (!next)
-        next = idle;
-
-    next->state = TASK_RUNNING;
-    next->cpu = core;
-    set_current_task(next);
-
-    if (next != prev && next != idle)
-        smp_get_core_info(core)->tasks_run++;
-
-    return next->sp;
-}
-
 void task_yield(void) {
-    asm volatile("nop");
+    unsigned long flags = sched_lock("task_yield");
+    sched_switch();
+    irq_restore(flags);
 }
 
 void task_sleep(unsigned int ms) {
+    unsigned long wake_time = timer_get_ticks() + timer_ms_to_ticks(ms);
+    unsigned long flags = sched_lock("task_sleep");
     task_t *self = get_current_task();
-    unsigned long ticks = (ms + 99) / 100;
 
-    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
-    // Another core may have just killed us; don't undo that
-    if (self->state == TASK_RUNNING) {
-        self->sleep_until = timer_get_tick_count() + ticks;
-        self->state = TASK_BLOCKED;
-    }
-    spin_unlock_irqrestore(&scheduler_lock, flags);
+    self->sleep_until = wake_time;
+    self->state = TASK_BLOCKED;
+    self->waiting_for = "sleep";
 
-    // The next tick queues us and switches away. We get back here, maybe on
-    // another core, once the scheduler has set us to RUNNING again.
-    while (self->state != TASK_RUNNING)
-        asm volatile("wfi");
+    task_t **link = &sleep_list.head;
+    while (*link && (*link)->sleep_until <= wake_time)
+        link = &(*link)->next;
+    queue_insert(&sleep_list, link, self);
+
+    sched_switch();
+    irq_restore(flags);
 }
 
 void task_exit(void) {
-    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
-    get_current_task()->state = TASK_DEAD;
-    spin_unlock_irqrestore(&scheduler_lock, flags);
-
-    // The next tick switches away for good
-    while (1)
-        asm volatile("wfi");
+    if (get_current_task()->mutexes_held) {
+        uart_lock();
+        uart_puts("[sched] BUG: task '");
+        uart_puts(get_current_task()->name);
+        uart_puts("' exited with a mutex locked\n");
+        uart_unlock();
+    }
+    sched_lock("task_exit");
+    sched_die();
 }

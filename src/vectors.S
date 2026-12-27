@@ -70,8 +70,8 @@ hang:
     wfe
     b       hang
 
-// ---- IRQ entry point ----
-irq_entry:
+// ---- Trapframe save ----
+.macro SAVE_REGS
     // Allocate trapframe (34 * 8 = 272 bytes)
     sub     sp, sp, #272
 
@@ -92,6 +92,23 @@ irq_entry:
     stp     x26, x27, [sp, #(26*8)]
     stp     x28, x29, [sp, #(28*8)]
     str     x30,       [sp, #(30*8)]
+.endm
+
+// Move to this core's own IRQ stack (uses x1, x2). Once the scheduler lets
+// go of a task, another core may resume it and use its stack while we are
+// still finishing the C code here.
+.macro USE_IRQ_STACK
+    mrs     x1, mpidr_el1
+    and     x1, x1, #3
+    add     x1, x1, #1
+    ldr     x2, =irq_stacks
+    add     x2, x2, x1, lsl #12     // top of this core's 4KB stack
+    mov     sp, x2
+.endm
+
+// ---- IRQ entry point ----
+irq_entry:
+    SAVE_REGS
 
     // Save ELR_EL1 and SPSR_EL1
     mrs     x0, elr_el1
@@ -101,19 +118,32 @@ irq_entry:
     // Call C handler: irq_handler_c(sp)
     // x0 = pointer to trapframe (also current SP)
     mov     x0, sp
-
-    // Run the handler on this core's own IRQ stack. Once the scheduler lets
-    // go of this task, another core may resume it and use its stack while
-    // we are still finishing the handler here.
-    mrs     x1, mpidr_el1
-    and     x1, x1, #3
-    add     x1, x1, #1
-    ldr     x2, =irq_stacks
-    add     x2, x2, x1, lsl #12     // top of this core's 4KB stack
-    mov     sp, x2
+    USE_IRQ_STACK
     bl      irq_handler_c
-    // Returns new SP in x0 (may be same or different task)
+    b       resume_task
 
+// ---- void sched_switch(void) ----
+// Lets a task leave the CPU without waiting for an interrupt. It saves the
+// same trapframe an IRQ would, set up so that resuming the task looks like
+// this function returning. The caller holds scheduler_lock with IRQs off;
+// sched_switch_c releases the lock once the task is off its stack.
+.global sched_switch
+sched_switch:
+    SAVE_REGS
+
+    // "ELR" = our return address, "SPSR" = EL1h with the current IRQ mask
+    mrs     x1, daif
+    mov     x2, #5
+    orr     x1, x1, x2
+    stp     x30, x1, [sp, #(31*8)]
+
+    mov     x0, sp
+    USE_IRQ_STACK
+    bl      sched_switch_c
+    // fall through
+
+// ---- Resume the task whose trapframe is at x0 ----
+resume_task:
     // Switch to returned SP (might be a different task)
     mov     sp, x0
 

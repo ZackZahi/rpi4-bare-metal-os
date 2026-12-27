@@ -6,6 +6,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 
 * ✅ **Multi-core SMP** — tasks run in parallel on all 4 Cortex-A72 cores, with per-core timers and spinlocks
 * ✅ **Preemptive scheduler** — round-robin across all cores with 100ms quantum, trapframe-based context switching
+* ✅ **Sleep, mutexes and message queues** — waiting tasks use no CPU and wake up right away, not on the next tick
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -38,7 +39,8 @@ rpi4-bare-metal-os/
 │       ├── uart.c          - UART driver (input/output)
 │       ├── timer.c         - ARM Generic Timer (SMP-safe)
 │       ├── gic.c           - GIC-400 + per-core ARM Local Peripherals
-│       ├── task.c          - Task scheduler (preemptive round-robin)
+│       ├── task.c          - Task scheduler (preemptive round-robin, sleep)
+│       ├── sync.c          - Mutexes and message queues
 │       ├── memory.c        - Page allocator + kmalloc heap
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── fs.c            - In-memory filesystem (ramfs)
@@ -48,6 +50,7 @@ rpi4-bare-metal-os/
 │   ├── timer.h
 │   ├── gic.h
 │   ├── task.h
+│   ├── sync.h
 │   ├── memory.h
 │   ├── mmu.h
 │   ├── fs.h
@@ -121,6 +124,10 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `ps` | List all tasks |
 | `spawn` | Launch demo tasks (counter + spinner) |
 | `burn` | Launch 3 CPU-heavy tasks that run in parallel |
+| `sleep MS` | Sleep, then show how long it really took |
+| `mutex` | 3 tasks add to one shared total, protected by a mutex |
+| `mutex off` | The same without the mutex, so updates get lost |
+| `queue` | One task sends messages to another |
 | `kill ID` | Terminate a task by ID |
 | `top` | Live task monitor (any key to exit) |
 | `memtest` | Launch memory stress test |
@@ -191,11 +198,11 @@ Hello from bare metal!
 rpi4:/docs> spawn
 Spawning 'counter' and 'spinner'...
 rpi4:/docs> ps
-ID  NAME            STATE       CORE
---  ----            -----       ----
+ID  NAME            STATE       CORE  WAITING FOR
+--  ----            -----       ----  -----------
 0   shell           RUNNING     0 <-- current
-1   counter         BLOCKED     -
-2   spinner         BLOCKED     -
+1   counter         BLOCKED     -     sleep
+2   spinner         BLOCKED     -     sleep
 ```
 
 ## How It Works
@@ -216,7 +223,17 @@ All 4 Cortex-A72 cores run tasks from one shared ready queue. Each core has its 
 * **IRQ stacks** — the interrupt handler runs on a per-core stack, so another core can resume the interrupted task as soon as the scheduler lock is released
 * **Uptime** — only core 0 advances the system tick count
 * **Locks** — ARMv8 spinlocks (LDAXR/STXR with WFE/SEV) protect the scheduler, the memory allocator and UART output. They are held with interrupts masked, so a task can't be switched out or killed while holding one
-* **Not locked yet** — the filesystem, which only the shell uses
+* **Filesystem** — protected by a mutex, so any task can use it
+
+### Waiting and Waking
+
+A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its registers and runs the next task straight away. It stays out of the ready queue until it is woken.
+
+* **Sleep** — sleeping tasks are in a list sorted by wake-up time. Cores set their timer to the first one if it comes before their next 100ms tick
+* **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
+* **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
+* **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
+* **Rule** — never sleep, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
 ### Memory Layout
 

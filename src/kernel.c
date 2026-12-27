@@ -9,6 +9,7 @@
 #include "mmu.h"
 #include "fs.h"
 #include "smp.h"
+#include "sync.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -18,23 +19,24 @@ static volatile int scheduler_enabled = 0;
 unsigned char irq_stacks[NUM_CORES][4096] __attribute__((aligned(16)));
 
 unsigned long irq_handler_c(unsigned long sp) {
-    unsigned int core = smp_core_id();
-    unsigned long ctl;
-    asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
+    int tick = 0;
 
-    if (ctl & 0x4) {
-        timer_handle_irq();
-
-        // Track per-core ticks
-        core_info_t *ci = smp_get_core_info(core);
-        ci->ticks++;
-
-        if (scheduler_enabled) {
-            spin_lock(&scheduler_lock);
-            sp = schedule_irq(sp);
-            spin_unlock(&scheduler_lock);
-        }
+    // Handle everything that is pending on this core
+    while (1) {
+        unsigned int ack = gic_get_interrupt();
+        if (GIC_INT_ID(ack) >= GIC_SPURIOUS) break;
+        // GIC_SGI_RESCHEDULE needs no work here: it only gets us to
+        // schedule_irq() below
+        if (GIC_INT_ID(ack) == GIC_TIMER)
+            tick |= timer_handle_irq();
+        gic_end_interrupt(ack);
     }
+
+    if (tick)
+        smp_get_core_info(smp_core_id())->ticks++;
+
+    if (scheduler_enabled)
+        sp = schedule_irq(sp, tick);
 
     return sp;
 }
@@ -184,6 +186,7 @@ static const char *commands[] = {
     "help", "time", "info", "clear", "ps", "spawn", "memtest",
     "mem", "alloc", "pgalloc", "pgfree", "kill", "top", "history", "mmu",
     "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "cat", "write", "rm", "cpus", "burn",
+    "sleep", "mutex", "queue",
     0
 };
 
@@ -426,6 +429,84 @@ static void task_burn(void) {
     uart_unlock();
 }
 
+// ---- Mutex demo: 3 tasks add to one counter ----
+
+#define ADDERS      3
+#define ADDS_EACH   50
+
+static mutex_t adder_mutex = MUTEX_INIT;
+static int adders_use_mutex;
+static volatile int adder_total;
+static int adders_done;
+static mutex_t adders_done_mutex = MUTEX_INIT;
+
+static void task_adder(void) {
+    for (int i = 0; i < ADDS_EACH; i++) {
+        if (adders_use_mutex) mutex_lock(&adder_mutex);
+        // Read, take a while, write back. If another task changes the total
+        // in between, its change is lost.
+        int value = adder_total;
+        task_sleep(1);
+        adder_total = value + 1;
+        if (adders_use_mutex) mutex_unlock(&adder_mutex);
+    }
+
+    mutex_lock(&adders_done_mutex);
+    int last = (++adders_done == ADDERS);
+    mutex_unlock(&adders_done_mutex);
+    if (last) {
+        uart_lock();
+        uart_puts("[adder] total is ");
+        uart_put_dec(adder_total);
+        uart_puts(", should be ");
+        uart_put_dec(ADDERS * ADDS_EACH);
+        uart_puts("\n");
+        uart_unlock();
+    }
+}
+
+// ---- Message queue demo: one task sends, another prints ----
+
+typedef struct {
+    int number;                 // 0 = no more messages
+    unsigned long sent_at;
+} demo_msg_t;
+
+static msgq_t demo_queue;
+static demo_msg_t demo_queue_buffer[4];
+
+static void task_sender(void) {
+    demo_msg_t msg;
+    for (int i = 1; i <= 5; i++) {
+        task_sleep(300);
+        msg.number = i;
+        msg.sent_at = timer_get_ticks();
+        msgq_send(&demo_queue, &msg);
+    }
+    msg.number = 0;
+    msgq_send(&demo_queue, &msg);
+}
+
+static void task_receiver(void) {
+    demo_msg_t msg;
+    while (1) {
+        msgq_receive(&demo_queue, &msg);
+        if (msg.number == 0) break;
+        unsigned long us = (timer_get_ticks() - msg.sent_at) * 1000 /
+                           (timer_get_frequency() / 1000);
+        uart_lock();
+        uart_puts("[receiver] message ");
+        uart_put_dec(msg.number);
+        uart_puts(" arrived after ");
+        uart_put_dec(us);
+        uart_puts(" us on core ");
+        uart_put_dec(smp_core_id());
+        uart_puts("\n");
+        uart_unlock();
+    }
+    uart_puts("[receiver] finished\n");
+}
+
 static void task_memtest(void) {
     uart_puts("[memtest] Allocating buffers...\n");
 
@@ -496,6 +577,9 @@ static void cmd_help(void) {
     uart_puts("  ps            List all tasks\n");
     uart_puts("  spawn         Launch demo tasks (counter + spinner)\n");
     uart_puts("  burn          Launch 3 CPU-heavy tasks that run in parallel\n");
+    uart_puts("  sleep MS      Sleep, then show how long it really took\n");
+    uart_puts("  mutex [off]   3 tasks share a counter, with or without a mutex\n");
+    uart_puts("  queue         One task sends messages to another\n");
     uart_puts("  kill ID       Terminate a task by ID\n");
     uart_puts("  top           Live task monitor (any key to exit)\n");
     uart_puts("  memtest       Launch memory test task\n");
@@ -526,8 +610,8 @@ static void cmd_help(void) {
 
 static void cmd_ps(void) {
     task_t *pool = get_task_pool();
-    uart_puts("ID  NAME            STATE       CORE\n");
-    uart_puts("--  ----            -----       ----\n");
+    uart_puts("ID  NAME            STATE       CORE  WAITING FOR\n");
+    uart_puts("--  ----            -----       ----  -----------\n");
     for (int i = 0; i < MAX_TASKS; i++) {
         if (pool[i].state == TASK_DEAD && pool[i].name[0] == '\0') continue;
         if (pool[i].state == TASK_DEAD && i != 0) continue;
@@ -539,12 +623,16 @@ static void cmd_ps(void) {
         int len = str_len(pool[i].name);
         for (int j = len; j < 16; j++) uart_putc(' ');
         // Other cores can change these while we print, so read them once
-        const char *state = state_name(pool[i].state);
+        task_state_t st = pool[i].state;
         int cpu = pool[i].cpu;
-        uart_puts(state);
-        for (int j = str_len(state); j < 12; j++) uart_putc(' ');
+        uart_puts(state_name(st));
+        for (int j = str_len(state_name(st)); j < 12; j++) uart_putc(' ');
         if (cpu >= 0) uart_put_dec(cpu);
         else          uart_putc('-');
+        if (st == TASK_BLOCKED) {
+            uart_puts("     ");
+            uart_puts(pool[i].waiting_for);
+        }
         if (&pool[i] == get_current_task()) uart_puts(" <-- current");
         uart_puts("\n");
         uart_unlock();
@@ -564,8 +652,8 @@ static void cmd_top(void) {
         uart_puts("\033[J");     // Clear from cursor to end of screen
 
         task_t *pool = get_task_pool();
-        uart_puts("ID  NAME            STATE       CORE  TICKS\n");
-        uart_puts("--  ----            -----       ----  -----\n");
+        uart_puts("ID  NAME            STATE       CORE  WAITING FOR\n");
+        uart_puts("--  ----            -----       ----  -----------\n");
 
         int active = 0;
         for (int i = 0; i < MAX_TASKS; i++) {
@@ -593,10 +681,12 @@ static void cmd_top(void) {
             uart_puts("     ");
 
             if (st == TASK_BLOCKED) {
-                long remaining = (long)pool[i].sleep_until - (long)timer_get_tick_count();
-                if (remaining > 0) {
-                    uart_put_dec((unsigned long)remaining);
-                    uart_puts(" left");
+                uart_puts(pool[i].waiting_for);
+                long left = (long)(pool[i].sleep_until - timer_get_ticks());
+                if (str_eq(pool[i].waiting_for, "sleep") && left > 0) {
+                    uart_puts(", ");
+                    uart_put_dec(left / (timer_get_frequency() / 1000));
+                    uart_puts(" ms left");
                 }
             }
 
@@ -616,20 +706,10 @@ static void cmd_top(void) {
         uart_put_dec(memory_get_free_pages());
         uart_puts(" pages\n");
 
-        // Wait ~500ms before refresh
-        // (Use a simple polling delay since we don't want task_sleep in shell)
-        unsigned long start;
-        asm volatile("mrs %0, cntpct_el0" : "=r"(start));
-        unsigned long freq;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        unsigned long target = start + freq / 2;  // 500ms
-        while (1) {
-            unsigned long now;
-            asm volatile("mrs %0, cntpct_el0" : "=r"(now));
-            if (now >= target) break;
-            // Check for keypress during wait
-            int k = uart_getc_nonblock();
-            if (k >= 0) goto top_done;
+        // Wait ~500ms before refresh, leaving the core to other tasks
+        for (int i = 0; i < 10; i++) {
+            task_sleep(50);
+            if (uart_getc_nonblock() >= 0) goto top_done;
         }
     }
 
@@ -659,7 +739,12 @@ static void cmd_kill(const char *arg) {
         }
     }
 
-    if (task_kill((unsigned int)id) == 0) {
+    int result = task_kill((unsigned int)id);
+    if (result == 1) {
+        uart_puts("Task ");
+        uart_put_dec(id);
+        uart_puts(" has a mutex locked and will stop when it unlocks it\n");
+    } else if (result == 0) {
         uart_puts("Killed task ");
         uart_put_dec(id);
         if (name) {
@@ -672,6 +757,67 @@ static void cmd_kill(const char *arg) {
         uart_puts("Task ");
         uart_put_dec(id);
         uart_puts(" not found or cannot be killed\n");
+    }
+}
+
+static int is_running(const char *name) {
+    task_t *pool = get_task_pool();
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (pool[i].state != TASK_DEAD && str_eq(pool[i].name, name)) {
+            uart_puts("Still running from last time (see 'ps' and 'kill')\n");
+            return 1;
+        }
+    return 0;
+}
+
+static void cmd_sleep(const char *arg) {
+    unsigned long ms = parse_num(arg);
+    if (ms == 0 || ms > 60000) {
+        uart_puts("Usage: sleep <1-60000 milliseconds>\n");
+        return;
+    }
+    unsigned long start = timer_get_ticks();
+    task_sleep(ms);
+    unsigned long us = (timer_get_ticks() - start) * 1000 / (timer_get_frequency() / 1000);
+    uart_puts("Slept for ");
+    uart_put_dec(us);
+    uart_puts(" us\n");
+}
+
+static void cmd_mutex(int use_mutex) {
+    if (is_running("adder")) return;
+    adders_use_mutex = use_mutex;
+    adder_total = 0;
+    adders_done = 0;
+    uart_puts("3 tasks each add 1 to a shared total 50 times, ");
+    uart_puts(use_mutex ? "with a mutex...\n" : "without a mutex...\n");
+    for (int i = 0; i < ADDERS; i++)
+        task_create(task_adder, "adder");
+}
+
+static void cmd_queue(void) {
+    if (is_running("sender") || is_running("receiver")) return;
+    msgq_init(&demo_queue, demo_queue_buffer, sizeof(demo_msg_t), 4);
+    task_create(task_receiver, "receiver");
+    task_create(task_sender, "sender");
+}
+
+static void cmd_cat(const char *path) {
+    char data[FS_MAX_DATA + 1];
+    long size = fs_read(path, data, sizeof(data));
+    if (size == FS_ERR_IS_DIR) {
+        uart_puts("cat: is a directory\n");
+    } else if (size < 0) {
+        uart_puts("cat: not found: ");
+        uart_puts(path);
+        uart_puts("\n");
+    } else if (size == 0) {
+        uart_puts("(empty)\n");
+    } else {
+        uart_puts(data);
+        // Add newline if content doesn't end with one
+        if (data[size - 1] != '\n')
+            uart_puts("\n");
     }
 }
 
@@ -857,6 +1003,11 @@ static void process_command(char *cmd) {
         return;
     }
 
+    if (str_neq(cmd, "sleep ", 6) == 0) { cmd_sleep(skip_arg(cmd, 5)); return; }
+    if (str_eq(cmd, "mutex"))     { cmd_mutex(1); return; }
+    if (str_eq(cmd, "mutex off")) { cmd_mutex(0); return; }
+    if (str_eq(cmd, "queue"))     { cmd_queue(); return; }
+
     if (str_eq(cmd, "memtest")) {
         uart_puts("Spawning 'memtest'...\n");
         task_create(task_memtest, "memtest");
@@ -950,27 +1101,12 @@ static void process_command(char *cmd) {
     }
 
     if (str_eq(cmd, "cd")) {
-        fs_set_cwd(fs_get_root());
+        fs_chdir("/");
         return;
     }
     if (str_neq(cmd, "cd ", 3) == 0) {
         const char *arg = skip_arg(cmd, 2);
-        if (arg[0] == '\0') {
-            fs_set_cwd(fs_get_root());
-        } else {
-            fs_node_t *dir = fs_resolve(arg);
-            if (!dir) {
-                uart_puts("cd: not found: ");
-                uart_puts(arg);
-                uart_puts("\n");
-            } else if (dir->type != FS_DIR) {
-                uart_puts("cd: not a directory: ");
-                uart_puts(arg);
-                uart_puts("\n");
-            } else {
-                fs_set_cwd(dir);
-            }
-        }
+        fs_chdir(arg[0] ? arg : "/");
         return;
     }
 
@@ -997,29 +1133,8 @@ static void process_command(char *cmd) {
 
     if (str_neq(cmd, "cat ", 4) == 0) {
         const char *arg = skip_arg(cmd, 3);
-        if (arg[0] == '\0') {
-            uart_puts("Usage: cat <filename>\n");
-            return;
-        }
-        unsigned long size = 0;
-        const char *data = fs_read(arg, &size);
-        if (!data) {
-            fs_node_t *node = fs_resolve(arg);
-            if (node && node->type == FS_DIR) {
-                uart_puts("cat: is a directory\n");
-            } else if (!node) {
-                uart_puts("cat: not found: ");
-                uart_puts(arg);
-                uart_puts("\n");
-            } else {
-                uart_puts("(empty)\n");
-            }
-        } else {
-            uart_puts(data);
-            // Add newline if content doesn't end with one
-            if (size > 0 && data[size - 1] != '\n')
-                uart_puts("\n");
-        }
+        if (arg[0] == '\0') uart_puts("Usage: cat <filename>\n");
+        else cmd_cat(arg);
         return;
     }
 
@@ -1068,7 +1183,8 @@ void kernel_main(void) {
     uart_puts(" Hz\n");
 
     timer_init(100);
-    gic_enable_interrupt(30);
+    gic_enable_interrupt(GIC_TIMER);
+    gic_enable_interrupt(GIC_SGI_RESCHEDULE);
     gic_enable_timer_irq();
 
     uart_puts("Scheduler init...\n");

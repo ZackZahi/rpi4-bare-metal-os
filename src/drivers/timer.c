@@ -2,7 +2,7 @@
 //
 // SMP-safe: timer_freq is read from the hardware register directly
 // rather than relying on a static variable that only core 0 sets.
-// Each core has its own physical timer (cntp_tval_el0, cntp_ctl_el0).
+// Each core has its own physical timer (cntp_cval_el0, cntp_ctl_el0).
 
 #include "timer.h"
 #include "smp.h"
@@ -12,6 +12,9 @@ static volatile unsigned long tick_count = 0;
 
 // Timer interval in ticks (set once by core 0, read by all)
 static volatile unsigned long timer_interval = 0;
+
+// When each core's next tick is due
+static unsigned long next_tick[NUM_CORES];
 
 unsigned long timer_get_frequency(void) {
     unsigned long freq;
@@ -32,27 +35,43 @@ void timer_init(unsigned int interval_ms) {
     unsigned long interval = (freq / 1000) * interval_ms;
     timer_interval = interval;
 
-    // Set timer compare value
-    asm volatile("msr cntp_tval_el0, %0" :: "r"(interval));
+    // First tick is one interval from now
+    next_tick[smp_core_id()] = timer_get_ticks() + interval;
+    timer_arm(0);
 
     // Enable timer, unmask interrupt
     unsigned long ctrl = 1;
     asm volatile("msr cntp_ctl_el0, %0" :: "r"(ctrl));
 }
 
-void timer_handle_irq(void) {
-    // Every core gets this interrupt, but only core 0 keeps system time
-    if (smp_core_id() == 0)
-        tick_count++;
+int timer_handle_irq(void) {
+    unsigned int core = smp_core_id();
+    int ticked = 0;
 
-    // Re-arm this core's timer
-    // Read interval from the shared variable (set by timer_init)
-    unsigned long interval = timer_interval;
-    if (interval == 0) {
-        // Fallback: compute from hardware frequency
-        interval = (timer_get_frequency() / 1000) * 100;
+    // A loop, so that ticks missed while IRQs were off still count
+    while (timer_get_ticks() >= next_tick[core]) {
+        next_tick[core] += timer_interval;
+        ticked = 1;
+        // Every core gets this interrupt, but only core 0 keeps system time
+        if (core == 0)
+            tick_count++;
     }
-    asm volatile("msr cntp_tval_el0, %0" :: "r"(interval));
+
+    timer_arm(0);
+    return ticked;
+}
+
+void timer_arm(unsigned long deadline) {
+    unsigned long when = next_tick[smp_core_id()];
+    if (deadline && deadline < when)
+        when = deadline;
+    // A time that has already passed fires straight away
+    asm volatile("msr cntp_cval_el0, %0" :: "r"(when));
+    asm volatile("isb");
+}
+
+unsigned long timer_ms_to_ticks(unsigned int ms) {
+    return (timer_get_frequency() / 1000) * ms;
 }
 
 unsigned long timer_get_tick_count(void) {

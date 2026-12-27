@@ -14,6 +14,7 @@
 #define GICD_ISENABLER  ((volatile unsigned int *)(GICD_BASE + 0x100))
 #define GICD_IPRIORITYR ((volatile unsigned int *)(GICD_BASE + 0x400))
 #define GICD_ITARGETSR  ((volatile unsigned int *)(GICD_BASE + 0x800))
+#define GICD_SGIR       ((volatile unsigned int *)(GICD_BASE + 0xF00))
 
 #define GICC_BASE       (GIC_BASE + 0x2000)
 #define GICC_CTLR       ((volatile unsigned int *)(GICC_BASE + 0x000))
@@ -100,9 +101,17 @@ int gic_timer_irq_pending_core(unsigned int core_id) {
 // ---- GIC interrupt acknowledge / end ----
 
 unsigned int gic_get_interrupt(void) {
-    return *GICC_IAR & 0x3FF;
+    return *GICC_IAR;
 }
 
-void gic_end_interrupt(unsigned int int_id) {
-    *GICC_EOIR = int_id;
+void gic_end_interrupt(unsigned int ack) {
+    *GICC_EOIR = ack;
+}
+
+// ---- Software-generated interrupts (one core interrupting another) ----
+
+void gic_send_sgi(unsigned int core_id, unsigned int int_id) {
+    // Make our memory writes visible before the other core is interrupted
+    asm volatile("dsb ishst" ::: "memory");
+    *GICD_SGIR = (1u << (16 + core_id)) | int_id;
 }

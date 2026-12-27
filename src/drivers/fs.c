@@ -3,10 +3,16 @@
 // Tree structure: each directory has a linked list of children.
 // File content is stored via kmalloc'd buffers.
 // Nodes are allocated from a static pool (no fragmentation).
+//
+// fs_mutex protects the whole tree. The public functions at the end of the
+// file lock it and call the static _locked ones, which do the work.
 
 #include "fs.h"
 #include "uart.h"
 #include "memory.h"
+#include "sync.h"
+
+static mutex_t fs_mutex = MUTEX_INIT;
 
 // ---- Node pool ----
 
@@ -172,7 +178,7 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
     return cur;
 }
 
-// ---- Public API ----
+// ---- Setup (before the scheduler starts, so no lock) ----
 
 void fs_init(void) {
     for (int i = 0; i < FS_MAX_NODES; i++) {
@@ -194,12 +200,9 @@ void fs_init(void) {
 fs_node_t *fs_get_root(void) { return root; }
 fs_node_t *fs_get_cwd(void)  { return cwd; }
 
-void fs_set_cwd(fs_node_t *dir) {
-    if (dir && dir->type == FS_DIR)
-        cwd = dir;
-}
+// ---- Operations (the caller holds fs_mutex) ----
 
-fs_node_t *fs_resolve(const char *path) {
+static fs_node_t *resolve_locked(const char *path) {
     if (!path || !path[0]) return cwd;
 
     fs_node_t *cur;
@@ -225,7 +228,7 @@ fs_node_t *fs_resolve(const char *path) {
     return cur;
 }
 
-fs_node_t *fs_mkdir(const char *path) {
+static fs_node_t *mkdir_locked(const char *path) {
     char basename[FS_NAME_MAX];
     fs_node_t *parent = resolve_parent(path, basename);
 
@@ -252,8 +255,8 @@ fs_node_t *fs_mkdir(const char *path) {
     return dir;
 }
 
-int fs_rmdir(const char *path) {
-    fs_node_t *node = fs_resolve(path);
+static int rmdir_locked(const char *path) {
+    fs_node_t *node = resolve_locked(path);
     if (!node) {
         uart_puts("rmdir: not found\n");
         return -1;
@@ -279,9 +282,9 @@ int fs_rmdir(const char *path) {
     return 0;
 }
 
-fs_node_t *fs_touch(const char *path) {
+static fs_node_t *touch_locked(const char *path) {
     // If file already exists, just return it
-    fs_node_t *existing = fs_resolve(path);
+    fs_node_t *existing = resolve_locked(path);
     if (existing) return existing;
 
     char basename[FS_NAME_MAX];
@@ -303,11 +306,11 @@ fs_node_t *fs_touch(const char *path) {
     return file;
 }
 
-fs_node_t *fs_write(const char *path, const char *content) {
+static fs_node_t *write_locked(const char *path, const char *content) {
     // Create file if it doesn't exist
-    fs_node_t *file = fs_resolve(path);
+    fs_node_t *file = resolve_locked(path);
     if (!file) {
-        file = fs_touch(path);
+        file = touch_locked(path);
         if (!file) return 0;
     }
 
@@ -341,16 +344,40 @@ fs_node_t *fs_write(const char *path, const char *content) {
     return file;
 }
 
-const char *fs_read(const char *path, unsigned long *size) {
-    fs_node_t *file = fs_resolve(path);
-    if (!file) return 0;
-    if (file->type != FS_FILE) return 0;
-    if (size) *size = file->size;
-    return file->data;
+static long read_locked(const char *path, char *buf, unsigned long bufsize) {
+    fs_node_t *file = resolve_locked(path);
+    if (!file) return FS_ERR_NOT_FOUND;
+    if (file->type != FS_FILE) return FS_ERR_IS_DIR;
+
+    unsigned long n = 0;
+    while (n < file->size && n + 1 < bufsize) {
+        buf[n] = file->data[n];
+        n++;
+    }
+    buf[n] = '\0';
+    return n;
 }
 
-int fs_rm(const char *path) {
-    fs_node_t *node = fs_resolve(path);
+static int chdir_locked(const char *path) {
+    fs_node_t *dir = resolve_locked(path);
+    if (!dir) {
+        uart_puts("cd: not found: ");
+        uart_puts(path);
+        uart_puts("\n");
+        return -1;
+    }
+    if (dir->type != FS_DIR) {
+        uart_puts("cd: not a directory: ");
+        uart_puts(path);
+        uart_puts("\n");
+        return -1;
+    }
+    cwd = dir;
+    return 0;
+}
+
+static int rm_locked(const char *path) {
+    fs_node_t *node = resolve_locked(path);
     if (!node) {
         uart_puts("rm: not found\n");
         return -1;
@@ -368,12 +395,12 @@ int fs_rm(const char *path) {
     return 0;
 }
 
-void fs_ls(const char *path) {
+static void ls_locked(const char *path) {
     fs_node_t *dir;
     if (!path || path[0] == '\0')
         dir = cwd;
     else
-        dir = fs_resolve(path);
+        dir = resolve_locked(path);
 
     if (!dir) {
         uart_puts("ls: not found\n");
@@ -412,7 +439,7 @@ void fs_ls(const char *path) {
     }
 }
 
-void fs_get_path(fs_node_t *node, char *buf, int bufsize) {
+static void get_path_locked(fs_node_t *node, char *buf, int bufsize) {
     if (!node || bufsize < 2) { buf[0] = '\0'; return; }
 
     // Build path by walking up to root
@@ -439,4 +466,74 @@ void fs_get_path(fs_node_t *node, char *buf, int bufsize) {
         }
     }
     buf[pos] = '\0';
+}
+
+// ---- Public API ----
+
+fs_node_t *fs_resolve(const char *path) {
+    mutex_lock(&fs_mutex);
+    fs_node_t *result = resolve_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_chdir(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = chdir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+fs_node_t *fs_mkdir(const char *path) {
+    mutex_lock(&fs_mutex);
+    fs_node_t *result = mkdir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_rmdir(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = rmdir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+fs_node_t *fs_touch(const char *path) {
+    mutex_lock(&fs_mutex);
+    fs_node_t *result = touch_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+fs_node_t *fs_write(const char *path, const char *content) {
+    mutex_lock(&fs_mutex);
+    fs_node_t *result = write_locked(path, content);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+long fs_read(const char *path, char *buf, unsigned long bufsize) {
+    mutex_lock(&fs_mutex);
+    long result = read_locked(path, buf, bufsize);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_rm(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = rm_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+void fs_ls(const char *path) {
+    mutex_lock(&fs_mutex);
+    ls_locked(path);
+    mutex_unlock(&fs_mutex);
+}
+
+void fs_get_path(fs_node_t *node, char *buf, int bufsize) {
+    mutex_lock(&fs_mutex);
+    get_path_locked(node, buf, bufsize);
+    mutex_unlock(&fs_mutex);
 }

@@ -20,10 +20,18 @@ void gic_enable_timer_irq_core(unsigned int core_id);  // Any core
 int gic_timer_irq_pending(void);
 int gic_timer_irq_pending_core(unsigned int core_id);
 
-// Read interrupt acknowledge register
+// Acknowledge the next pending interrupt. The low 10 bits are its number
+// (GIC_SPURIOUS or above: none). Pass the whole value to gic_end_interrupt().
 unsigned int gic_get_interrupt(void);
+#define GIC_INT_ID(ack)     ((ack) & 0x3FF)
+#define GIC_SPURIOUS        1020
+#define GIC_TIMER           30      // Each core's own timer
 
 // Signal end of interrupt
-void gic_end_interrupt(unsigned int int_id);
+void gic_end_interrupt(unsigned int ack);
+
+// Interrupt one core sends another to make it run the scheduler now
+#define GIC_SGI_RESCHEDULE  0
+void gic_send_sgi(unsigned int core_id, unsigned int int_id);
 
 #endif // GIC_H
