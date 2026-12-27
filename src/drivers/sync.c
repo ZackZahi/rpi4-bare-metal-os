@@ -7,6 +7,7 @@
 #include "sync.h"
 #include "smp.h"
 #include "uart.h"
+#include "vm.h"
 
 // ---- Mutex ----
 
@@ -78,11 +79,14 @@ void mutex_unlock(mutex_t *m) {
 
 // ---- Message queue ----
 
-static void copy_msg(msgq_t *q, void *dst, const void *src) {
-    unsigned char *d = dst;
-    const unsigned char *s = src;
-    for (unsigned int i = 0; i < q->msg_size; i++)
-        d[i] = s[i];
+// Copy a message between a queue slot and a task's buffer. The task may be a
+// process other than the current one, with the buffer in its private memory.
+static void copy_from_task(msgq_t *q, void *slot, task_t *task, const void *msg) {
+    vm_copy(0, slot, task->space, msg, q->msg_size);
+}
+
+static void copy_to_task(msgq_t *q, task_t *task, void *msg, const void *slot) {
+    vm_copy(task->space, msg, 0, slot, q->msg_size);
 }
 
 // Address of the n-th oldest slot
@@ -105,13 +109,14 @@ static int send_locked(msgq_t *q, const void *msg) {
     // If someone is waiting, the queue is empty: give it to them directly
     task_t *receiver = sched_dequeue(&q->receivers);
     if (receiver) {
-        copy_msg(q, receiver->msg, msg);
+        vm_copy(receiver->space, receiver->msg,
+                get_current_task()->space, msg, q->msg_size);
         sched_wake(receiver);
         return 1;
     }
     if (q->count == q->capacity)
         return 0;
-    copy_msg(q, slot(q, q->count), msg);
+    copy_from_task(q, slot(q, q->count), get_current_task(), msg);
     q->count++;
     return 1;
 }
@@ -120,14 +125,14 @@ static int send_locked(msgq_t *q, const void *msg) {
 static int receive_locked(msgq_t *q, void *msg) {
     if (q->count == 0)
         return 0;
-    copy_msg(q, msg, slot(q, 0));
+    copy_to_task(q, get_current_task(), msg, slot(q, 0));
     q->first = (q->first + 1) % q->capacity;
     q->count--;
 
     // That made room for the message of the first waiting sender
     task_t *sender = sched_dequeue(&q->senders);
     if (sender) {
-        copy_msg(q, slot(q, q->count), sender->msg);
+        copy_from_task(q, slot(q, q->count), sender, sender->msg);
         q->count++;
         sched_wake(sender);
     }
@@ -135,6 +140,7 @@ static int receive_locked(msgq_t *q, void *msg) {
 }
 
 void msgq_send(msgq_t *q, const void *msg) {
+    vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_send");
     if (send_locked(q, msg)) {
         spin_unlock(&scheduler_lock);
@@ -147,6 +153,7 @@ void msgq_send(msgq_t *q, const void *msg) {
 }
 
 void msgq_receive(msgq_t *q, void *msg) {
+    vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_receive");
     if (receive_locked(q, msg)) {
         spin_unlock(&scheduler_lock);
@@ -159,6 +166,7 @@ void msgq_receive(msgq_t *q, void *msg) {
 }
 
 int msgq_try_send(msgq_t *q, const void *msg) {
+    vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_try_send");
     int ok = send_locked(q, msg);
     spin_unlock_irqrestore(&scheduler_lock, flags);
@@ -166,6 +174,7 @@ int msgq_try_send(msgq_t *q, const void *msg) {
 }
 
 int msgq_try_receive(msgq_t *q, void *msg) {
+    vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_try_receive");
     int ok = receive_locked(q, msg);
     spin_unlock_irqrestore(&scheduler_lock, flags);

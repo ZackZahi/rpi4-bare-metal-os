@@ -2,6 +2,7 @@
 //
 // Identity mapping: virtual address == physical address
 // Uses 4KB granule with 2MB block descriptors at level 2.
+// This is the kernel's part. Private memory for processes is in vm.c.
 //
 // Translation: VA → L0 table → L1 table → L2 block (2MB)
 //
@@ -28,39 +29,9 @@
 #include "mmu.h"
 #include "uart.h"
 
-// ---- Page table entry bits ----
-
-#define PT_VALID        (1UL << 0)
-#define PT_TABLE        (1UL << 1)    // For L0/L1: points to next-level table
-#define PT_BLOCK        (0UL << 1)    // For L1/L2: 1GB/2MB block mapping
-#define PT_PAGE         (1UL << 1)    // For L3: 4KB page
-
-// Access flag (must be set or we get access fault)
-#define PT_AF           (1UL << 10)
-
-// Shareability
-#define PT_ISH          (3UL << 8)    // Inner shareable
-#define PT_OSH          (2UL << 8)    // Outer shareable
-
-// Access permissions
-#define PT_AP_RW_EL1    (0UL << 6)    // EL1 read/write, EL0 no access
-#define PT_AP_RW_ALL    (1UL << 6)    // EL1+EL0 read/write
-#define PT_AP_RO_EL1    (2UL << 6)    // EL1 read-only
-#define PT_AP_RO_ALL    (3UL << 6)    // EL1+EL0 read-only
-
-// Attribute index (selects from MAIR_EL1)
-#define PT_ATTR(idx)    ((unsigned long)(idx) << 2)
-
-// Our MAIR indices:
-//   0 = Device-nGnRnE (0x00)
-//   1 = Normal, cacheable, write-back (0xFF)
-#define MT_DEVICE       0
-#define MT_NORMAL       1
-
 // Convenience macros for block descriptors
-#define BLOCK_DEVICE    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_DEVICE) | PT_OSH | PT_AP_RW_EL1)
-#define BLOCK_NORMAL    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_NORMAL) | PT_ISH | PT_AP_RW_EL1)
-#define TABLE_ENTRY     (PT_VALID | PT_TABLE)
+#define BLOCK_DEVICE    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_DEVICE) | PT_OSH | PT_AP_RW_EL1 | PT_PXN | PT_UXN)
+#define BLOCK_NORMAL    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_NORMAL) | PT_ISH | PT_AP_RW_EL1 | PT_UXN)
 
 // ---- Page tables (16KB-aligned, in BSS) ----
 // Using __attribute__((aligned)) puts them in BSS with proper alignment
@@ -173,6 +144,10 @@ void mmu_init(void) {
     uart_puts("  MMU enabled! Identity-mapped with caches on.\n");
 }
 
+unsigned long *mmu_kernel_l0(void) {
+    return l0_table;
+}
+
 int mmu_is_enabled(void) {
     return mmu_enabled;
 }
@@ -245,8 +220,9 @@ void mmu_dump_config(void) {
     uart_puts("\nMemory map:\n");
     uart_puts("  0x00000000-0x3FFFFFFF  1GB RAM    (Normal, cacheable)\n");
     uart_puts("  0xC0000000-0xFFFFFFFF  1GB Device (UART, GIC, timers)\n");
+    uart_puts("  0x8000000000 and up    Private memory, different in each process\n");
 
     uart_puts("\nPage tables: ");
     uart_put_dec(4 * 4);
-    uart_puts(" KB (4 tables x 4KB)\n");
+    uart_puts(" KB (4 tables x 4KB), plus at least 16 KB per process\n");
 }

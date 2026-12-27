@@ -13,6 +13,7 @@ typedef enum {
 } task_state_t;
 
 struct task;
+struct vm_space;
 
 // FIFO list of tasks. A task is in at most one: the ready queue, the sleep
 // list, or the waiters of a mutex or message queue.
@@ -34,12 +35,18 @@ typedef struct task {
     void *msg;                  // Message being sent or received while blocked
     unsigned int mutexes_held;
     int kill_pending;           // Killed, but still holding a mutex
+    struct vm_space *space;     // Private memory if it is a process, or 0
 } task_t;
 
 // Scheduler API
 void scheduler_init(void);                      // Core 0, before IRQs are on
 void scheduler_init_core(unsigned int core_id);  // Each secondary core
 void task_create(void (*entry_point)(void), const char *name);
+
+// Start a process: a task with private memory (see vm.h). It gets `pages`
+// zeroed pages at PROCESS_BASE, freed when it ends. Returns 0, or -1 on failure.
+int process_create(void (*entry_point)(void), const char *name, unsigned int pages);
+
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
 void task_exit(void);
@@ -71,6 +78,10 @@ void sched_wake(task_t *task);
 
 // End the current task. Doesn't return.
 void sched_die(void);
+
+// Stop the current task from an exception handler, if it is a process that can
+// be stopped safely. Otherwise returns.
+void process_fault_exit(void);
 
 // Task info
 task_t *get_current_task(void);  // Task running on the calling core

@@ -24,6 +24,8 @@
 //     timer to the first of those if that comes before its own tick.
 //   - A core with nothing to run switches to its own idle task, which is
 //     never in the queue.
+//   - Switching task also switches to its page tables (vm.c). A process's
+//     memory is freed once no core uses those tables any more.
 //   - scheduler_lock protects everything here. task->cpu says which core is
 //     still on a task's stack: a slot is only reused once that is -1.
 
@@ -32,6 +34,7 @@
 #include "timer.h"
 #include "smp.h"
 #include "gic.h"
+#include "vm.h"
 
 // Trapframe size: 34 unsigned longs (x0-x30, ELR, SPSR, padding)
 #define TRAPFRAME_SIZE 34
@@ -182,7 +185,8 @@ void scheduler_init_core(unsigned int core_id) {
     set_current_task(&idle_tasks[core_id]);
 }
 
-void task_create(void (*entry_point)(void), const char *name) {
+// space: the task's private memory, or 0. Returns 0, or -1 if there is no room.
+static int create_task(void (*entry_point)(void), const char *name, vm_space_t *space) {
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
 
     // A task killed while running stays on its stack until its core stops it
@@ -196,19 +200,41 @@ void task_create(void (*entry_point)(void), const char *name) {
     if (!task) {
         spin_unlock_irqrestore(&scheduler_lock, flags);
         uart_puts("[sched] ERROR: no free task slots\n");
-        return;
+        return -1;
     }
 
     task->id = next_task_id++;
     task->state = TASK_READY;
     task->mutexes_held = 0;
     task->kill_pending = 0;
+    task->space = space;
     strcpy_local(task->name, name);
 
     init_task_trapframe(task, entry_point);
     sched_wake(task);
 
     spin_unlock_irqrestore(&scheduler_lock, flags);
+    return 0;
+}
+
+void task_create(void (*entry_point)(void), const char *name) {
+    create_task(entry_point, name, 0);
+}
+
+int process_create(void (*entry_point)(void), const char *name, unsigned int pages) {
+    vm_space_t *space = vm_create();
+    if (space) {
+        if (vm_alloc(space, PROCESS_BASE, pages) == 0 &&
+            create_task(entry_point, name, space) == 0)
+            return 0;
+        vm_destroy(space);
+    }
+    uart_lock();
+    uart_puts("[sched] ERROR: could not start process '");
+    uart_puts(name);
+    uart_puts("'\n");
+    uart_unlock();
+    return -1;
 }
 
 // ---- Switching ----
@@ -216,7 +242,9 @@ void task_create(void (*entry_point)(void), const char *name) {
 // Leave prev, whose registers are saved at sp, and pick what this core runs
 // next. Call with scheduler_lock held, on this core's IRQ stack: once the
 // lock is released, another core can safely resume prev.
-static unsigned long switch_from(task_t *prev, unsigned long sp) {
+// If prev was a process that has ended, *ended is set to its address space, for
+// the caller to destroy after releasing the lock.
+static unsigned long switch_from(task_t *prev, unsigned long sp, vm_space_t **ended) {
     unsigned int core = smp_core_id();
     task_t *idle = &idle_tasks[core];
 
@@ -238,6 +266,12 @@ static unsigned long switch_from(task_t *prev, unsigned long sp) {
     next->state = TASK_RUNNING;
     next->cpu = core;
     set_current_task(next);
+    vm_switch(next->space);
+
+    if (prev->state == TASK_DEAD) {
+        *ended = prev->space;
+        prev->space = 0;
+    }
 
     if (next != prev && next != idle)
         smp_get_core_info(core)->tasks_run++;
@@ -262,6 +296,7 @@ static void arm_timer(void) {
 unsigned long schedule_irq(unsigned long sp, int quantum_over) {
     unsigned int core = smp_core_id();
     task_t *prev = get_current_task();
+    vm_space_t *ended = 0;
 
     spin_lock(&scheduler_lock);
     wake_sleepers();
@@ -269,18 +304,23 @@ unsigned long schedule_irq(unsigned long sp, int quantum_over) {
 
     // Let a running task finish its quantum, unless it was just killed
     if (quantum_over || prev == &idle_tasks[core] || prev->state == TASK_DEAD)
-        sp = switch_from(prev, sp);
+        sp = switch_from(prev, sp, &ended);
 
     arm_timer();
     spin_unlock(&scheduler_lock);
+    if (ended)
+        vm_destroy(ended);
     return sp;
 }
 
 // From sched_switch() in vectors.S
 unsigned long sched_switch_c(unsigned long sp) {
-    sp = switch_from(get_current_task(), sp);
+    vm_space_t *ended = 0;
+    sp = switch_from(get_current_task(), sp, &ended);
     arm_timer();
     spin_unlock(&scheduler_lock);
+    if (ended)
+        vm_destroy(ended);
     return sp;
 }
 
@@ -368,9 +408,17 @@ int task_kill(unsigned int task_id) {
 
     queue_remove(task);
     task->state = TASK_DEAD;
-    if (task->cpu >= 0)
+    vm_space_t *ended = 0;
+    if (task->cpu >= 0) {
+        // Its core is still using its memory, and will free it
         gic_send_sgi(task->cpu, GIC_SGI_RESCHEDULE);
+    } else {
+        ended = task->space;
+        task->space = 0;
+    }
     spin_unlock_irqrestore(&scheduler_lock, flags);
+    if (ended)
+        vm_destroy(ended);
 
     // If it is running on another core, that core stops it when it gets the
     // interrupt. Wait for that, but not forever: the core may have crashed.
@@ -415,5 +463,43 @@ void task_exit(void) {
         uart_unlock();
     }
     sched_lock("task_exit");
+    sched_die();
+}
+
+// If it had IRQs on and holds no mutex, task_kill() could have stopped it at this
+// very point, so it is safe to do it now. spsr_el1 still has the state from
+// before the exception.
+void process_fault_exit(void) {
+    task_t *self = get_current_task();
+    unsigned long spsr;
+    asm volatile("mrs %0, spsr_el1" : "=r"(spsr));
+    if (!self || !self->space || (spsr & (1 << 7)) || self->mutexes_held)
+        return;
+
+    unsigned long esr, elr, far;
+    asm volatile("mrs %0, esr_el1" : "=r"(esr));
+    asm volatile("mrs %0, elr_el1" : "=r"(elr));
+    asm volatile("mrs %0, far_el1" : "=r"(far));
+    unsigned long ec = (esr >> 26) & 0x3F;
+
+    uart_lock();
+    uart_puts("[vm] process '");
+    uart_puts(self->name);
+    uart_puts("' (task ");
+    uart_put_dec(self->id);
+    if (ec == 0x21 || ec == 0x25) {     // Instruction or data abort
+        uart_puts(") used address ");
+        uart_put_hex(far);
+        uart_puts(", which it may not");
+    } else {
+        uart_puts(") caused an exception, ESR ");
+        uart_put_hex(esr);
+    }
+    uart_puts(". Stopped at PC ");
+    uart_put_hex(elr);
+    uart_puts("\n");
+    uart_unlock();
+
+    spin_lock(&scheduler_lock);
     sched_die();
 }

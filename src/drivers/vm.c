@@ -1,0 +1,191 @@
+// vm.c - Private memory for processes (see vm.h for the layout)
+//
+// Every address space has its own L0 table. Entry 0 points to the kernel's L1
+// table, which all of them share, and entry 1 to private tables:
+//
+//   L0[0] → kernel L1 → kernel L2 (2MB blocks)
+//   L0[1] → own L1    → own L2    → own L3 → private 4KB pages
+//
+// The TLB remembers translations. Private ones are tagged with the space's
+// number (ASID), so switching process doesn't need a TLB flush. Kernel ones
+// are global: valid in every space.
+
+#include "vm.h"
+#include "mmu.h"
+#include "memory.h"
+#include "smp.h"
+#include "task.h"
+
+// A dead process's space is freed just after its task slot, by the core that
+// ran it, so there can be a few more spaces than tasks
+#define MAX_SPACES      (MAX_TASKS + NUM_CORES)
+
+static vm_space_t spaces[MAX_SPACES];
+static spinlock_t spaces_lock = SPINLOCK_INIT;  // Protects in_use
+
+// Private data page: readable and writable, also from user mode, never executable
+#define PAGE_PRIVATE    (PT_VALID | PT_PAGE | PT_AF | PT_ATTR(MT_NORMAL) | PT_ISH | \
+                         PT_AP_RW_ALL | PT_NG | PT_PXN | PT_UXN)
+
+static void *alloc_zeroed_page(void) {
+    unsigned long *page = page_alloc();
+    if (page)
+        for (int i = 0; i < 512; i++)
+            page[i] = 0;
+    return page;
+}
+
+// Kernel memory is identity-mapped, so a table's physical address is also
+// where we can read it
+static unsigned long *entry_target(unsigned long entry) {
+    return (unsigned long *)(entry & PT_ADDR_MASK);
+}
+
+// Find the L3 entry for a private address. create: add missing tables.
+static unsigned long *find_entry(vm_space_t *space, unsigned long addr, int create) {
+    unsigned long *table = space->l0;
+    for (int shift = 39; shift > 12; shift -= 9) {
+        unsigned long *entry = &table[(addr >> shift) & 511];
+        if (!(*entry & PT_VALID)) {
+            void *page = create ? alloc_zeroed_page() : 0;
+            if (!page) return 0;
+            // The MMU must not see the new table before its zeroes
+            asm volatile("dsb ishst" ::: "memory");
+            *entry = (unsigned long)page | TABLE_ENTRY;
+        }
+        table = entry_target(*entry);
+    }
+    return &table[(addr >> 12) & 511];
+}
+
+vm_space_t *vm_create(void) {
+    vm_space_t *space = 0;
+    unsigned long flags = spin_lock_irqsave(&spaces_lock);
+    for (int i = 0; i < MAX_SPACES; i++) {
+        if (!spaces[i].in_use) {
+            space = &spaces[i];
+            space->in_use = 1;
+            space->asid = i + 1;    // 0 is the kernel's own
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&spaces_lock, flags);
+    if (!space) return 0;
+
+    space->pages = 0;
+    space->l0 = alloc_zeroed_page();
+    if (!space->l0) {
+        space->in_use = 0;
+        return 0;
+    }
+    space->l0[0] = mmu_kernel_l0()[0];
+    asm volatile("dsb ishst" ::: "memory");
+    return space;
+}
+
+// Free a table and everything below it. Level 3 entries are data pages.
+static void free_table(unsigned long *table, int level) {
+    for (int i = 0; i < 512; i++) {
+        if (!(table[i] & PT_VALID)) continue;
+        if (level < 3)
+            free_table(entry_target(table[i]), level + 1);
+        else
+            page_free(entry_target(table[i]));
+    }
+    page_free(table);
+}
+
+void vm_destroy(vm_space_t *space) {
+    // Every core must forget these translations before the pages, or the ASID,
+    // go to someone else
+    asm volatile("dsb ishst\n"
+                 "tlbi aside1is, %0\n"
+                 "dsb ish\n"
+                 "isb" :: "r"((unsigned long)space->asid << 48) : "memory");
+
+    // Not entry 0: that is the kernel's
+    if (space->l0[1] & PT_VALID)
+        free_table(entry_target(space->l0[1]), 1);
+    page_free(space->l0);
+
+    unsigned long flags = spin_lock_irqsave(&spaces_lock);
+    space->in_use = 0;
+    spin_unlock_irqrestore(&spaces_lock, flags);
+}
+
+int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages) {
+    if (!space || (addr & (PAGE_SIZE - 1)) || addr < PROCESS_BASE ||
+        addr >= PROCESS_END || pages > (PROCESS_END - addr) / PAGE_SIZE)
+        return -1;
+
+    int result = 0;
+    for (; pages > 0; pages--, addr += PAGE_SIZE) {
+        unsigned long *entry = find_entry(space, addr, 1);
+        void *page = (entry && !(*entry & PT_VALID)) ? alloc_zeroed_page() : 0;
+        if (!page) {
+            result = -1;
+            break;
+        }
+        asm volatile("dsb ishst" ::: "memory");
+        *entry = (unsigned long)page | PAGE_PRIVATE;
+        space->pages++;
+    }
+    asm volatile("dsb ishst\n"
+                 "isb" ::: "memory");
+    return result;
+}
+
+void vm_switch(vm_space_t *space) {
+    unsigned long ttbr = (unsigned long)mmu_kernel_l0();
+    if (space)
+        ttbr = (unsigned long)space->l0 | ((unsigned long)space->asid << 48);
+
+    unsigned long current;
+    asm volatile("mrs %0, ttbr0_el1" : "=r"(current));
+    if (current == ttbr) return;
+    asm volatile("msr ttbr0_el1, %0\n"
+                 "isb" :: "r"(ttbr) : "memory");
+}
+
+void *vm_kernel_address(vm_space_t *space, const void *addr) {
+    unsigned long a = (unsigned long)addr;
+    if (a < PROCESS_BASE) return (void *)a;     // Already a kernel address
+    if (!space || a >= PROCESS_END) return 0;
+
+    unsigned long *entry = find_entry(space, a, 0);
+    if (!entry || !(*entry & PT_VALID)) return 0;
+    return (unsigned char *)entry_target(*entry) + (a & (PAGE_SIZE - 1));
+}
+
+void vm_copy(vm_space_t *dst_space, void *dst,
+             vm_space_t *src_space, const void *src, unsigned long size) {
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+
+    // Neighboring private pages can be far apart in RAM, so go page by page
+    while (size > 0) {
+        unsigned char *to = vm_kernel_address(dst_space, d);
+        const unsigned char *from = vm_kernel_address(src_space, s);
+        if (!to || !from) return;
+
+        unsigned long chunk = PAGE_SIZE - ((unsigned long)d & (PAGE_SIZE - 1));
+        unsigned long src_left = PAGE_SIZE - ((unsigned long)s & (PAGE_SIZE - 1));
+        if (chunk > src_left) chunk = src_left;
+        if (chunk > size) chunk = size;
+
+        for (unsigned long i = 0; i < chunk; i++)
+            to[i] = from[i];
+        d += chunk;
+        s += chunk;
+        size -= chunk;
+    }
+}
+
+void vm_touch(const void *addr, unsigned long size) {
+    unsigned long p = (unsigned long)addr;
+    unsigned long end = p + size;
+    while (p < end) {
+        (void)*(const volatile unsigned char *)p;
+        p = (p & ~(PAGE_SIZE - 1UL)) + PAGE_SIZE;
+    }
+}

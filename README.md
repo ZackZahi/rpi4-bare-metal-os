@@ -8,6 +8,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Preemptive scheduler** — round-robin across all cores with 100ms quantum, trapframe-based context switching
 * ✅ **Sleep, mutexes and message queues** — waiting tasks use no CPU and wake up right away, not on the next tick
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
+* ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **Interactive shell** — command history, tab completion, line editing
@@ -43,6 +44,7 @@ rpi4-bare-metal-os/
 │       ├── sync.c          - Mutexes and message queues
 │       ├── memory.c        - Page allocator + kmalloc heap
 │       ├── mmu.c           - MMU with identity-mapped page tables
+│       ├── vm.c           - Private memory for processes (page tables, 4KB pages)
 │       ├── fs.c            - In-memory filesystem (ramfs)
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
 ├── include/
@@ -53,6 +55,7 @@ rpi4-bare-metal-os/
 │   ├── sync.h
 │   ├── memory.h
 │   ├── mmu.h
+│   ├── vm.h
 │   ├── fs.h
 │   └── smp.h
 ├── build/                  - Build artifacts
@@ -128,6 +131,8 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `mutex` | 3 tasks add to one shared total, protected by a mutex |
 | `mutex off` | The same without the mutex, so updates get lost |
 | `queue` | One task sends messages to another |
+| `procs` | 2 processes use the same address without a clash |
+| `fault` | A process uses memory it doesn't have and is stopped |
 | `kill ID` | Terminate a task by ID |
 | `top` | Live task monitor (any key to exit) |
 | `memtest` | Launch memory stress test |
@@ -236,6 +241,16 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the shell. Until then the shell is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
 * **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
+### Processes
+
+A process is a task with its own page tables, started with `process_create(entry, name, pages)`. Addresses below 512GB are the kernel's and the same for everyone. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own zeroed memory.
+
+* **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
+* **Bad address** — if a process causes a fault, only that process is stopped. If it held a spinlock or mutex at that moment, the core halts with a report instead, because the data they protect may be half changed
+* **Ending** — private memory and page tables are freed when a process exits, is killed, or faults
+* **Message queues** — messages can be sent from and received into private memory. Mutexes and queues themselves must be in kernel memory
+* **Not yet** — processes still run in kernel mode (EL1), so one can still reach the kernel's memory, and through it all of RAM, by using a kernel address. Their code and stack are in kernel memory too. The page tables already deny kernel memory to user mode (EL0), which will enforce this
+
 ### Memory Layout
 
 | Address Range | Size | Description |
@@ -243,6 +258,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 | `0x00000000 - 0x0007FFFF` | 512KB | Firmware / spin table |
 | `0x00080000 - 0x0009FFFF` | ~128KB | Kernel code + data + BSS |
 | `0x000A0000+` | ~64MB | Page allocator + heap |
+| `0x8000000000+` | — | Private memory, different in each process |
 | `0xC0000000 - 0xFFFFFFFF` | 1GB | Device memory (MMIO) |
 | `0xFE000000` | — | BCM2711 peripherals (UART, GPIO) |
 | `0xFF800000` | — | ARM Local Peripherals (timer routing) |
@@ -251,7 +267,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 ### MMU Configuration
 
 * 4KB granule, 48-bit virtual address space
-* 2MB block descriptors at L2 (4-level page tables, 16KB total)
+* 2MB block descriptors at L2 for the kernel (16KB of page tables), 4KB pages for process memory
 * RAM: Normal memory, write-back cacheable, inner shareable
 * Devices: Device-nGnRnE, outer shareable
 * Identity mapped (VA == PA)

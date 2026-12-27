@@ -5,6 +5,10 @@
 // handlers, which can't sleep (they can use the two msgq functions marked
 // below). Never use these while holding a spinlock,
 // including uart_lock().
+//
+// A mutex, a message queue and the queue's buffer must be in kernel memory, not
+// in a process's private memory: other tasks use them too. The messages you
+// send or receive can be in private memory.
 
 #ifndef SYNC_H
 #define SYNC_H
