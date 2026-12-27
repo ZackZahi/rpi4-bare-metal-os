@@ -1,12 +1,14 @@
 // smp.c - Multi-core (SMP) support for Raspberry Pi 4
 //
-// Wakes secondary cores via QEMU raspi4b spin table (0xE0/0xE8/0xF0).
+// Wakes secondary cores via the spin table (0xE0/0xE8/0xF0), which QEMU's
+// raspi4b and the real Pi 4 firmware both use.
 // Each core gets its own timer IRQ and runs the shared scheduler.
 
 #include "smp.h"
 #include "uart.h"
 #include "timer.h"
 #include "gic.h"
+#include "mmu.h"
 
 // ---- Spinlock implementation (ARMv8 exclusives) ----
 
@@ -106,6 +108,14 @@ extern void secondary_entry(void);
 
 // ---- Wake secondary cores ----
 
+// Write the entry point to a core's spin table slot, push it out to RAM
+// (the parked core polls with its caches off), then signal it
+static void wake_core(unsigned long slot, unsigned long entry) {
+    *(volatile unsigned long *)slot = entry;
+    cache_clean_range((const volatile void *)slot, sizeof(entry));
+    asm volatile("sev");
+}
+
 void smp_init(void) {
     // Init core 0 info
     cores[0].online = 1;
@@ -129,22 +139,22 @@ void smp_init(void) {
     asm volatile("mrs %0, tcr_el1"   : "=r"(smp_shared_tcr));
     asm volatile("mrs %0, mair_el1"  : "=r"(smp_shared_mair));
 
-    // Ensure all writes are visible before waking cores
-    asm volatile("dsb sy");
+    // Secondary cores read these with their MMU and caches off, so the
+    // values must be in RAM, not just in core 0's cache
+    cache_clean_range(&smp_shared_ttbr0, sizeof(smp_shared_ttbr0));
+    cache_clean_range(&smp_shared_tcr, sizeof(smp_shared_tcr));
+    cache_clean_range(&smp_shared_mair, sizeof(smp_shared_mair));
 
     unsigned long entry = (unsigned long)secondary_entry;
 
     uart_puts("  Waking core 1...");
-    *(volatile unsigned long *)0xE0 = entry;
-    asm volatile("sev");
+    wake_core(0xE0, entry);
 
     uart_puts(" core 2...");
-    *(volatile unsigned long *)0xE8 = entry;
-    asm volatile("sev");
+    wake_core(0xE8, entry);
 
     uart_puts(" core 3...");
-    *(volatile unsigned long *)0xF0 = entry;
-    asm volatile("sev");
+    wake_core(0xF0, entry);
 
     // Wait for cores to come online (poll for ~200ms)
     unsigned long start, freq;

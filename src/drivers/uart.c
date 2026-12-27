@@ -15,19 +15,11 @@
 
 // GPIO registers
 #define GPFSEL1         ((volatile unsigned int*)(MMIO_BASE + 0x00200004))
-#define GPPUD           ((volatile unsigned int*)(MMIO_BASE + 0x00200094))
-#define GPPUDCLK0       ((volatile unsigned int*)(MMIO_BASE + 0x00200098))
+#define GPIO_PUP_PDN_CNTRL_REG0 ((volatile unsigned int*)(MMIO_BASE + 0x002000E4))
 
 // UART Flag Register bits
 #define UART_FR_RXFE    (1 << 4)    // Receive FIFO empty
 #define UART_FR_TXFF    (1 << 5)    // Transmit FIFO full
-
-// Simple delay function
-static void delay(unsigned int count) {
-    while(count--) {
-        asm volatile("nop");
-    }
-}
 
 // Initialize UART
 void uart_init(void) {
@@ -42,12 +34,12 @@ void uart_init(void) {
     selector |= 4 << 15;      // Set to alt0
     *GPFSEL1 = selector;
     
-    // Disable pull up/down for pins 14,15
-    *GPPUD = 0x00000000;
-    delay(150);
-    *GPPUDCLK0 = (1 << 14) | (1 << 15);
-    delay(150);
-    *GPPUDCLK0 = 0x00000000;
+    // Pulls (Pi 4 has 2 bits per pin): none on TX, pull-up on RX so the
+    // line idles high when nothing is plugged in
+    unsigned int pulls = *GPIO_PUP_PDN_CNTRL_REG0;
+    pulls &= ~((3u << 28) | (3u << 30));  // GPIO 14, 15: no pull
+    pulls |= 1u << 30;                    // GPIO 15: pull-up
+    *GPIO_PUP_PDN_CNTRL_REG0 = pulls;
     
     // Clear pending interrupts
     *UART0_ICR = 0x7FF;

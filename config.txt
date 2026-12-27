@@ -1,0 +1,11 @@
+# config.txt - Raspberry Pi 4 firmware settings for this OS
+# Copy to the root of the SD card's FAT32 boot partition
+
+# Boot kernel8.img in 64-bit mode at the address it is linked for
+arm_64bit=1
+kernel_address=0x80000
+
+# Serial console: PL011 on GPIO 14 (TX) and 15 (RX), 115200 baud
+enable_uart=1
+init_uart_clock=48000000
+dtoverlay=disable-bt

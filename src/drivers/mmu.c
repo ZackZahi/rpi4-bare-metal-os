@@ -144,6 +144,11 @@ void mmu_init(void) {
 
     // Ensure all table writes are visible before enabling MMU
     asm volatile("dsb ish");
+
+    // Real hardware can hold stale entries from before we started
+    asm volatile("tlbi vmalle1");
+    asm volatile("ic iallu");
+    asm volatile("dsb nsh");
     asm volatile("isb");
 
     uart_puts("  Enabling MMU...\n");
@@ -170,6 +175,18 @@ void mmu_init(void) {
 
 int mmu_is_enabled(void) {
     return mmu_enabled;
+}
+
+void cache_clean_range(const volatile void *addr, unsigned long size) {
+    unsigned long ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    unsigned long line = 4UL << ((ctr >> 16) & 0xF);    // smallest D-cache line
+
+    unsigned long p = (unsigned long)addr & ~(line - 1);
+    unsigned long end = (unsigned long)addr + size;
+    for (; p < end; p += line)
+        asm volatile("dc civac, %0" :: "r"(p) : "memory");
+    asm volatile("dsb sy" ::: "memory");
 }
 
 void mmu_dump_config(void) {

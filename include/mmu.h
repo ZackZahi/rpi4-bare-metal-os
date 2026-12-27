@@ -17,6 +17,10 @@ void mmu_init(void);
 // Query MMU state
 int mmu_is_enabled(void);
 
+// Write a memory range back from the D-cache to RAM, so that a core
+// running with its MMU and caches off can see it
+void cache_clean_range(const volatile void *addr, unsigned long size);
+
 // Print MMU configuration (for shell 'mmu' command)
 void mmu_dump_config(void);
 

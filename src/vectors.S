@@ -19,48 +19,53 @@
 
 .global vectors
 
+// Report an unexpected exception: x0 = vector number (0-15)
+.macro FATAL num
+    .align 7
+    mov     x0, #\num
+    b       fatal_entry
+.endm
+
 .align 11
 vectors:
     // Current EL with SP0
-    .align 7
-    b       hang        // Synchronous
-    .align 7
-    b       hang        // IRQ
-    .align 7
-    b       hang        // FIQ
-    .align 7
-    b       hang        // SError
+    FATAL 0             // Synchronous
+    FATAL 1             // IRQ
+    FATAL 2             // FIQ
+    FATAL 3             // SError
 
     // Current EL with SPx  <-- this is us (EL1 using SP_EL1)
-    .align 7
-    b       hang        // Synchronous
+    FATAL 4             // Synchronous
     .align 7
     b       irq_entry   // IRQ
-    .align 7
-    b       hang        // FIQ
-    .align 7
-    b       hang        // SError
+    FATAL 6             // FIQ
+    FATAL 7             // SError
 
     // Lower EL using AArch64
-    .align 7
-    b       hang
-    .align 7
-    b       hang
-    .align 7
-    b       hang
-    .align 7
-    b       hang
+    FATAL 8
+    FATAL 9
+    FATAL 10
+    FATAL 11
 
     // Lower EL using AArch32
-    .align 7
-    b       hang
-    .align 7
-    b       hang
-    .align 7
-    b       hang
-    .align 7
-    b       hang
+    FATAL 12
+    FATAL 13
+    FATAL 14
+    FATAL 15
 
+// ---- Fatal exception entry ----
+// Never returns, so registers can be overwritten. Uses a separate
+// per-core stack because the current one may be what caused the fault.
+fatal_entry:
+    mov     x1, sp                  // x1 = SP at the fault
+    mov     x2, x30                 // x2 = LR at the fault
+    mrs     x3, mpidr_el1
+    and     x3, x3, #3
+    add     x3, x3, #1
+    ldr     x4, =fatal_stacks
+    add     x4, x4, x3, lsl #12     // top of this core's 4KB stack
+    mov     sp, x4
+    bl      fatal_exception_c
 hang:
     wfe
     b       hang

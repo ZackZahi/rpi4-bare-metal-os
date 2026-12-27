@@ -68,6 +68,9 @@ el1_setup:
     msr     tcr_el1, x0
 
     dsb     ish
+    tlbi    vmalle1                 // Drop stale TLB and I-cache entries
+    ic      iallu
+    dsb     nsh
     isb
 
     // Enable MMU + caches

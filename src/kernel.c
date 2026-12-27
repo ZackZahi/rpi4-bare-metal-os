@@ -36,6 +36,66 @@ unsigned long irq_handler_c(unsigned long sp) {
     return sp;
 }
 
+// ========== Fatal Exceptions ==========
+
+// One 4KB stack per core, used by fatal_entry in vectors.S
+unsigned char fatal_stacks[NUM_CORES][4096] __attribute__((aligned(16)));
+
+static const char *exception_name(unsigned long ec) {
+    switch (ec) {
+        case 0x00: return "undefined instruction";
+        case 0x07: return "FP/SIMD access trapped";
+        case 0x20:
+        case 0x21: return "instruction abort";
+        case 0x22: return "PC alignment fault";
+        case 0x24:
+        case 0x25: return "data abort";
+        case 0x26: return "SP alignment fault";
+        default:   return "other";
+    }
+}
+
+// Called from vectors.S; the core halts when this returns
+void fatal_exception_c(unsigned long vector, unsigned long sp, unsigned long lr) {
+    static const char *kinds[] = { "Synchronous", "IRQ", "FIQ", "SError" };
+    static volatile int in_fatal[NUM_CORES];
+    unsigned int core = smp_core_id();
+    unsigned long esr, elr, far, spsr;
+
+    // If the report itself faults, stop instead of looping
+    if (in_fatal[core]) return;
+    in_fatal[core] = 1;
+
+    asm volatile("mrs %0, esr_el1"  : "=r"(esr));
+    asm volatile("mrs %0, elr_el1"  : "=r"(elr));
+    asm volatile("mrs %0, far_el1"  : "=r"(far));
+    asm volatile("mrs %0, spsr_el1" : "=r"(spsr));
+
+    uart_puts("\n\n*** FATAL EXCEPTION on core ");
+    uart_put_dec(core);
+    uart_puts(" ***\n  Type: ");
+    uart_puts(kinds[vector & 3]);
+    if ((vector & 3) == 0) {
+        uart_puts(", ");
+        uart_puts(exception_name((esr >> 26) & 0x3F));
+    }
+    uart_puts(" (vector ");
+    uart_put_dec(vector);
+    uart_puts(")\n  ESR:  ");
+    uart_put_hex(esr);
+    uart_puts("\n  ELR:  ");
+    uart_put_hex(elr);
+    uart_puts("\n  FAR:  ");
+    uart_put_hex(far);
+    uart_puts("\n  SPSR: ");
+    uart_put_hex(spsr);
+    uart_puts("\n  SP:   ");
+    uart_put_hex(sp);
+    uart_puts("\n  LR:   ");
+    uart_put_hex(lr);
+    uart_puts("\nCore halted.\n");
+}
+
 // ========== String Utilities ==========
 
 static int str_eq(const char *s1, const char *s2) {

@@ -7,7 +7,7 @@ DRIVER_DIR = $(SRC_DIR)/drivers
 INC_DIR = include
 BUILD_DIR = build
 
-CFLAGS = -Wall -O2 -ffreestanding -nostdinc -nostdlib -nostartfiles -mcpu=cortex-a72 -I$(INC_DIR)
+CFLAGS = -Wall -O2 -ffreestanding -nostdinc -nostdlib -nostartfiles -mcpu=cortex-a72 -mgeneral-regs-only -mstrict-align -I$(INC_DIR)
 ASMFLAGS =
 
 OBJS = $(BUILD_DIR)/boot.o \
