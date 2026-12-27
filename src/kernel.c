@@ -14,6 +14,9 @@ static volatile int scheduler_enabled = 0;
 
 // ========== IRQ Handler ==========
 
+// One 4KB stack per core, used by irq_entry in vectors.S
+unsigned char irq_stacks[NUM_CORES][4096] __attribute__((aligned(16)));
+
 unsigned long irq_handler_c(unsigned long sp) {
     unsigned int core = smp_core_id();
     unsigned long ctl;
@@ -63,8 +66,13 @@ void fatal_exception_c(unsigned long vector, unsigned long sp, unsigned long lr)
     unsigned long esr, elr, far, spsr;
 
     // If the report itself faults, stop instead of looping
-    if (in_fatal[core]) return;
+    if (in_fatal[core]) {
+        uart_lock_abandon();
+        return;
+    }
     in_fatal[core] = 1;
+    smp_get_core_info(core)->online = 0;
+    uart_lock();
 
     asm volatile("mrs %0, esr_el1"  : "=r"(esr));
     asm volatile("mrs %0, elr_el1"  : "=r"(elr));
@@ -94,6 +102,7 @@ void fatal_exception_c(unsigned long vector, unsigned long sp, unsigned long lr)
     uart_puts("\n  LR:   ");
     uart_put_hex(lr);
     uart_puts("\nCore halted.\n");
+    uart_lock_abandon();
 }
 
 // ========== String Utilities ==========
@@ -174,7 +183,7 @@ static void print_prompt(void) {
 static const char *commands[] = {
     "help", "time", "info", "clear", "ps", "spawn", "memtest",
     "mem", "alloc", "pgalloc", "pgfree", "kill", "top", "history", "mmu",
-    "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "cat", "write", "rm", "cpus",
+    "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "cat", "write", "rm", "cpus", "burn",
     0
 };
 
@@ -369,9 +378,13 @@ static void shell_readline(char *buf) {
 
 static void task_counter(void) {
     for (int i = 1; i <= 5; i++) {
+        uart_lock();    // Keep the line in one piece
         uart_puts("[counter] ");
         uart_put_dec(i);
-        uart_puts("/5\n");
+        uart_puts("/5 on core ");
+        uart_put_dec(smp_core_id());
+        uart_puts("\n");
+        uart_unlock();
         task_sleep(1000);
     }
     uart_puts("[counter] finished\n");
@@ -380,12 +393,37 @@ static void task_counter(void) {
 static void task_spinner(void) {
     const char spin[] = "|/-\\";
     for (int i = 0; i < 20; i++) {
+        uart_lock();
         uart_puts("[spinner] ");
         uart_putc(spin[i % 4]);
+        uart_puts(" on core ");
+        uart_put_dec(smp_core_id());
         uart_puts("\n");
+        uart_unlock();
         task_sleep(500);
     }
     uart_puts("[spinner] finished\n");
+}
+
+// Pure CPU work, to show tasks running in parallel
+static void task_burn(void) {
+    unsigned long start = timer_get_ticks();
+    unsigned int first_core = smp_core_id();
+
+    for (volatile unsigned long i = 0; i < 300000000UL; i++) { }
+
+    unsigned long ms = (timer_get_ticks() - start) / (timer_get_frequency() / 1000);
+    uart_lock();
+    uart_puts("[burn] task ");
+    uart_put_dec(get_current_task()->id);
+    uart_puts(" started on core ");
+    uart_put_dec(first_core);
+    uart_puts(", finished on core ");
+    uart_put_dec(smp_core_id());
+    uart_puts(" after ");
+    uart_put_dec(ms);
+    uart_puts(" ms\n");
+    uart_unlock();
 }
 
 static void task_memtest(void) {
@@ -400,9 +438,11 @@ static void task_memtest(void) {
         for (int i = 0; i < 256; i++) buf2[i] = 'B';
         for (int i = 0; i < 1024; i++) buf3[i] = 'C';
 
+        uart_lock();
         uart_puts("[memtest] Verifying: ");
         uart_putc(buf1[0]); uart_putc(buf2[0]); uart_putc(buf3[0]);
         uart_puts(" (expect ABC)\n");
+        uart_unlock();
 
         task_sleep(2000);
 
@@ -421,9 +461,11 @@ static void task_memtest(void) {
         uart_puts("[memtest] Allocation failed!\n");
     }
 
+    uart_lock();
     uart_puts("[memtest] Done. Free: ");
     uart_put_dec(memory_get_free_pages());
     uart_puts(" pages\n");
+    uart_unlock();
 }
 
 // ========== Command Processor ==========
@@ -438,6 +480,13 @@ static const char *state_name(task_state_t s) {
     }
 }
 
+static void put_dec_padded(unsigned long val, int width) {
+    uart_put_dec(val);
+    int len = 1;
+    while (val >= 10) { val /= 10; len++; }
+    for (; len < width; len++) uart_putc(' ');
+}
+
 static void cmd_help(void) {
     uart_puts("Available commands:\n");
     uart_puts("  help          Show this help message\n");
@@ -446,6 +495,7 @@ static void cmd_help(void) {
     uart_puts("  clear         Clear screen\n");
     uart_puts("  ps            List all tasks\n");
     uart_puts("  spawn         Launch demo tasks (counter + spinner)\n");
+    uart_puts("  burn          Launch 3 CPU-heavy tasks that run in parallel\n");
     uart_puts("  kill ID       Terminate a task by ID\n");
     uart_puts("  top           Live task monitor (any key to exit)\n");
     uart_puts("  memtest       Launch memory test task\n");
@@ -476,20 +526,28 @@ static void cmd_help(void) {
 
 static void cmd_ps(void) {
     task_t *pool = get_task_pool();
-    uart_puts("ID  NAME            STATE\n");
-    uart_puts("--  ----            -----\n");
+    uart_puts("ID  NAME            STATE       CORE\n");
+    uart_puts("--  ----            -----       ----\n");
     for (int i = 0; i < MAX_TASKS; i++) {
         if (pool[i].state == TASK_DEAD && pool[i].name[0] == '\0') continue;
         if (pool[i].state == TASK_DEAD && i != 0) continue;
+        uart_lock();
         uart_put_dec(pool[i].id);
         if (pool[i].id < 10) uart_puts("   ");
         else uart_puts("  ");
         uart_puts(pool[i].name);
         int len = str_len(pool[i].name);
         for (int j = len; j < 16; j++) uart_putc(' ');
-        uart_puts(state_name(pool[i].state));
+        // Other cores can change these while we print, so read them once
+        const char *state = state_name(pool[i].state);
+        int cpu = pool[i].cpu;
+        uart_puts(state);
+        for (int j = str_len(state); j < 12; j++) uart_putc(' ');
+        if (cpu >= 0) uart_put_dec(cpu);
+        else          uart_putc('-');
         if (&pool[i] == get_current_task()) uart_puts(" <-- current");
         uart_puts("\n");
+        uart_unlock();
     }
 }
 
@@ -506,27 +564,35 @@ static void cmd_top(void) {
         uart_puts("\033[J");     // Clear from cursor to end of screen
 
         task_t *pool = get_task_pool();
-        uart_puts("ID  NAME            STATE       TICKS\n");
-        uart_puts("--  ----            -----       -----\n");
+        uart_puts("ID  NAME            STATE       CORE  TICKS\n");
+        uart_puts("--  ----            -----       ----  -----\n");
 
         int active = 0;
         for (int i = 0; i < MAX_TASKS; i++) {
             if (pool[i].state == TASK_DEAD && pool[i].name[0] == '\0') continue;
             if (pool[i].state == TASK_DEAD && i != 0) continue;
 
+            uart_lock();
             uart_put_dec(pool[i].id);
             if (pool[i].id < 10) uart_puts("   ");
             else uart_puts("  ");
             uart_puts(pool[i].name);
             int len = str_len(pool[i].name);
             for (int j = len; j < 16; j++) uart_putc(' ');
-            uart_puts(state_name(pool[i].state));
+            // Other cores can change these while we print, so read them once
+            task_state_t st = pool[i].state;
+            int cpu = pool[i].cpu;
+            uart_puts(state_name(st));
 
             // Pad state column
-            int slen = str_len(state_name(pool[i].state));
+            int slen = str_len(state_name(st));
             for (int j = slen; j < 12; j++) uart_putc(' ');
 
-            if (pool[i].state == TASK_BLOCKED) {
+            if (cpu >= 0) uart_put_dec(cpu);
+            else          uart_putc('-');
+            uart_puts("     ");
+
+            if (st == TASK_BLOCKED) {
                 long remaining = (long)pool[i].sleep_until - (long)timer_get_tick_count();
                 if (remaining > 0) {
                     uart_put_dec((unsigned long)remaining);
@@ -536,6 +602,7 @@ static void cmd_top(void) {
 
             if (&pool[i] == get_current_task()) uart_puts(" *");
             uart_puts("\n");
+            uart_unlock();
             active++;
         }
 
@@ -719,18 +786,26 @@ static void process_command(char *cmd) {
     if (str_eq(cmd, "mmu"))     { mmu_dump_config(); return; }
 
     if (str_eq(cmd, "cpus")) {
-        uart_puts("CORE  STATUS   TICKS\n");
-        uart_puts("----  ------   -----\n");
+        task_t *pool = get_task_pool();
+        uart_puts("CORE  STATUS   TICKS     SWITCHES  TASK\n");
+        uart_puts("----  ------   -----     --------  ----\n");
         for (int i = 0; i < NUM_CORES; i++) {
             core_info_t *ci = smp_get_core_info(i);
+            uart_lock();
             uart_puts("  ");
             uart_put_dec(i);
             uart_puts("    ");
             if (ci->online) uart_puts("online   ");
             else            uart_puts("offline  ");
-            uart_put_dec(ci->ticks);
+            put_dec_padded(ci->ticks, 10);
+            put_dec_padded(ci->tasks_run, 10);
+            const char *name = "idle";
+            for (int t = 0; t < MAX_TASKS; t++)
+                if (pool[t].cpu == i) name = pool[t].name;
+            uart_puts(name);
             if ((unsigned int)i == smp_core_id()) uart_puts("  <-- you");
             uart_puts("\n");
+            uart_unlock();
         }
         return;
     }
@@ -756,7 +831,7 @@ static void process_command(char *cmd) {
         uart_puts("Timer: ");
         uart_put_dec(timer_get_frequency());
         uart_puts(" Hz\n");
-        uart_puts("Scheduler: preemptive round-robin (100ms quantum)\n");
+        uart_puts("Scheduler: preemptive round-robin on all cores (100ms quantum)\n");
         uart_puts("Max tasks: ");
         uart_put_dec(MAX_TASKS);
         uart_puts("\n");
@@ -772,6 +847,13 @@ static void process_command(char *cmd) {
         uart_puts("Spawning 'counter' and 'spinner'...\n");
         task_create(task_counter, "counter");
         task_create(task_spinner, "spinner");
+        return;
+    }
+
+    if (str_eq(cmd, "burn")) {
+        uart_puts("Spawning 3 CPU-heavy tasks (see 'cpus' and 'ps')...\n");
+        for (int i = 0; i < 3; i++)
+            task_create(task_burn, "burn");
         return;
     }
 

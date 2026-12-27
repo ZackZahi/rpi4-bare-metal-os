@@ -10,18 +10,41 @@
 // For NEW tasks, we build a fake trapframe on their stack so that when
 // vectors.S restores from it and does eret, execution starts at the
 // task's entry point.
+//
+// Multi-core:
+//   - All cores share one ready queue. On its own timer tick, each core puts
+//     its task back in the queue and takes the next one that is ready.
+//   - A core with nothing to run switches to its own idle task, which is
+//     never in the queue.
+//   - scheduler_lock protects everything here. task->cpu says which core is
+//     still on a task's stack: a slot is only reused once that is -1.
 
 #include "task.h"
 #include "uart.h"
 #include "timer.h"
+#include "smp.h"
 
 // Trapframe size: 34 unsigned longs (x0-x30, ELR, SPSR, padding)
 #define TRAPFRAME_SIZE 34
 
 static task_t task_pool[MAX_TASKS];
-static task_t *current_task = 0;
+static task_t idle_tasks[NUM_CORES];
 static task_t *ready_queue_head = 0;
 static unsigned int next_task_id = 0;
+
+// ---- Current task ----
+// Kept in TPIDR_EL1, a register each core has its own copy of. Reading it is
+// one instruction, so a task can't be moved to another core halfway through.
+
+static void set_current_task(task_t *task) {
+    asm volatile("msr tpidr_el1, %0" :: "r"(task));
+}
+
+task_t *get_current_task(void) {
+    task_t *task;
+    asm volatile("mrs %0, tpidr_el1" : "=r"(task));
+    return task;
+}
 
 // ---- Queue helpers ----
 
@@ -83,11 +106,7 @@ static void remove_from_queue(task_t *target) {
 
 // ---- Task exit trampoline ----
 static void task_exit_trampoline(void) {
-    if (current_task) {
-        current_task->state = TASK_DEAD;
-    }
-    while (1)
-        asm volatile("wfi");
+    task_exit();
 }
 
 // ---- Build fake trapframe for a new task ----
@@ -116,17 +135,30 @@ static void strcpy_local(char *dst, const char *src) {
 
 // ---- Public API ----
 
-task_t *get_current_task(void) {
-    return current_task;
-}
-
 task_t *get_task_pool(void) {
     return task_pool;
+}
+
+// Runs when a core has nothing else to do
+static void idle_loop(void) {
+    while (1)
+        asm volatile("wfi");
+}
+
+static void init_idle_task(unsigned int core_id) {
+    task_t *idle = &idle_tasks[core_id];
+    idle->id = 0;
+    idle->state = TASK_READY;
+    idle->cpu = -1;
+    idle->sleep_until = 0;
+    idle->next = 0;
+    strcpy_local(idle->name, "idle");
 }
 
 void scheduler_init(void) {
     for (int i = 0; i < MAX_TASKS; i++) {
         task_pool[i].state = TASK_DEAD;
+        task_pool[i].cpu = -1;
         task_pool[i].id = 0;
         task_pool[i].next = 0;
         task_pool[i].name[0] = '\0';
@@ -138,27 +170,41 @@ void scheduler_init(void) {
     task_t *shell = &task_pool[0];
     shell->id = next_task_id++;
     shell->state = TASK_RUNNING;
+    shell->cpu = 0;
     shell->sleep_until = 0;
     shell->next = 0;
     strcpy_local(shell->name, "shell");
     shell->sp = 0;
 
-    current_task = shell;
+    set_current_task(shell);
+
+    // Core 0's own context is the shell, so its idle task starts from scratch
+    init_idle_task(0);
+    init_task_trapframe(&idle_tasks[0], idle_loop);
+}
+
+// Adopt a secondary core's current context as its idle task
+void scheduler_init_core(unsigned int core_id) {
+    init_idle_task(core_id);
+    idle_tasks[core_id].state = TASK_RUNNING;
+    idle_tasks[core_id].cpu = core_id;
+    set_current_task(&idle_tasks[core_id]);
 }
 
 void task_create(void (*entry_point)(void), const char *name) {
-    asm volatile("msr daifset, #2");
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
 
+    // A dead task's core stays on its stack until that core's next tick
     task_t *task = 0;
     for (int i = 0; i < MAX_TASKS; i++) {
-        if (task_pool[i].state == TASK_DEAD) {
+        if (task_pool[i].state == TASK_DEAD && task_pool[i].cpu < 0) {
             task = &task_pool[i];
             break;
         }
     }
     if (!task) {
+        spin_unlock_irqrestore(&scheduler_lock, flags);
         uart_puts("[sched] ERROR: no free task slots\n");
-        asm volatile("msr daifclr, #2");
         return;
     }
 
@@ -171,66 +217,71 @@ void task_create(void (*entry_point)(void), const char *name) {
     init_task_trapframe(task, entry_point);
     enqueue_task(task);
 
-    asm volatile("msr daifclr, #2");
+    spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 // Kill a task by ID. Returns 0 on success, -1 if not found.
-// Cannot kill the shell (task 0) or the currently running task via this API.
+// Cannot kill the shell (task 0) or the calling task via this API.
 int task_kill(unsigned int task_id) {
-    asm volatile("msr daifset, #2");
+    task_t *task = 0;
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
 
-    for (int i = 0; i < MAX_TASKS; i++) {
+    // Start at 1: slot 0 is the shell
+    for (int i = 1; i < MAX_TASKS; i++) {
         if (task_pool[i].id == task_id && task_pool[i].state != TASK_DEAD) {
-            // Don't kill the shell
-            if (&task_pool[i] == &task_pool[0]) {
-                asm volatile("msr daifclr, #2");
-                return -1;
-            }
-            // Don't kill self (use task_exit for that)
-            if (&task_pool[i] == current_task) {
-                asm volatile("msr daifclr, #2");
-                return -1;
-            }
-
-            // Remove from ready queue if queued
-            remove_from_queue(&task_pool[i]);
-
-            // Mark dead
-            task_pool[i].state = TASK_DEAD;
-            task_pool[i].next = 0;
-
-            asm volatile("msr daifclr, #2");
-            return 0;
+            task = &task_pool[i];
+            break;
         }
     }
+    // Don't kill self (use task_exit for that)
+    if (!task || task == get_current_task()) {
+        spin_unlock_irqrestore(&scheduler_lock, flags);
+        return -1;
+    }
 
-    asm volatile("msr daifclr, #2");
-    return -1;
+    remove_from_queue(task);
+    task->state = TASK_DEAD;
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+
+    // If it is running on another core, it stops at that core's next tick.
+    // Wait for that, but not forever: the core may have crashed.
+    unsigned long start = timer_get_ticks();
+    unsigned long limit = timer_get_frequency() / 2;
+    while (task->state == TASK_DEAD && task->cpu >= 0 &&
+           timer_get_ticks() - start < limit)
+        asm volatile("yield");
+    return 0;
 }
 
 unsigned long schedule_irq(unsigned long old_sp) {
-    if (!current_task) return old_sp;
+    unsigned int core = smp_core_id();
+    task_t *idle = &idle_tasks[core];
+    task_t *prev = get_current_task();
 
-    current_task->sp = old_sp;
+    // We are on this core's IRQ stack, so once the lock is released another
+    // core can safely resume prev
+    prev->sp = old_sp;
+    prev->cpu = -1;
 
-    task_t *prev = current_task;
-
-    if (prev->state == TASK_RUNNING) {
+    if (prev->state == TASK_RUNNING)
         prev->state = TASK_READY;
+
+    // Blocked tasks are queued too, so their sleep timers get checked
+    if (prev != idle && prev->state != TASK_DEAD)
         enqueue_task(prev);
-    }
 
     task_t *next = dequeue_ready_task();
+    if (!next)
+        next = idle;
 
-    if (!next) {
-        prev->state = TASK_RUNNING;
-        current_task = prev;
-        return prev->sp;
-    }
+    next->state = TASK_RUNNING;
+    next->cpu = core;
+    set_current_task(next);
 
-    current_task = next;
-    current_task->state = TASK_RUNNING;
-    return current_task->sp;
+    if (next != prev && next != idle)
+        smp_get_core_info(core)->tasks_run++;
+
+    return next->sp;
 }
 
 void task_yield(void) {
@@ -238,28 +289,29 @@ void task_yield(void) {
 }
 
 void task_sleep(unsigned int ms) {
-    if (!current_task) return;
-
-    asm volatile("msr daifset, #2");
+    task_t *self = get_current_task();
     unsigned long ticks = (ms + 99) / 100;
-    current_task->sleep_until = timer_get_tick_count() + ticks;
-    current_task->state = TASK_BLOCKED;
-    // Re-enqueue so dequeue_ready_task can check the sleep timer
-    enqueue_task(current_task);
-    asm volatile("msr daifclr, #2");
 
-    // Spin until the scheduler wakes us (sets state back to RUNNING)
-    while (current_task->state == TASK_BLOCKED)
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    // Another core may have just killed us; don't undo that
+    if (self->state == TASK_RUNNING) {
+        self->sleep_until = timer_get_tick_count() + ticks;
+        self->state = TASK_BLOCKED;
+    }
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+
+    // The next tick queues us and switches away. We get back here, maybe on
+    // another core, once the scheduler has set us to RUNNING again.
+    while (self->state != TASK_RUNNING)
         asm volatile("wfi");
 }
 
 void task_exit(void) {
-    if (!current_task) return;
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    get_current_task()->state = TASK_DEAD;
+    spin_unlock_irqrestore(&scheduler_lock, flags);
 
-    asm volatile("msr daifset, #2");
-    current_task->state = TASK_DEAD;
-    asm volatile("msr daifclr, #2");
-
+    // The next tick switches away for good
     while (1)
         asm volatile("wfi");
 }

@@ -101,6 +101,16 @@ irq_entry:
     // Call C handler: irq_handler_c(sp)
     // x0 = pointer to trapframe (also current SP)
     mov     x0, sp
+
+    // Run the handler on this core's own IRQ stack. Once the scheduler lets
+    // go of this task, another core may resume it and use its stack while
+    // we are still finishing the handler here.
+    mrs     x1, mpidr_el1
+    and     x1, x1, #3
+    add     x1, x1, #1
+    ldr     x2, =irq_stacks
+    add     x2, x2, x1, lsl #12     // top of this core's 4KB stack
+    mov     sp, x2
     bl      irq_handler_c
     // Returns new SP in x0 (may be same or different task)
 

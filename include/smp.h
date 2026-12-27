@@ -19,6 +19,31 @@ typedef struct {
 void spin_lock(spinlock_t *lk);
 void spin_unlock(spinlock_t *lk);
 
+// Mask IRQs on this core and return the previous mask, for irq_restore()
+static inline unsigned long irq_save(void) {
+    unsigned long flags;
+    asm volatile("mrs %0, daif" : "=r"(flags));
+    asm volatile("msr daifset, #2" ::: "memory");
+    return flags;
+}
+
+static inline void irq_restore(unsigned long flags) {
+    asm volatile("msr daif, %0" :: "r"(flags) : "memory");
+}
+
+// Lock with IRQs masked. Any lock a task can hold must be taken this way:
+// otherwise the task could be switched out, or killed, while holding it.
+static inline unsigned long spin_lock_irqsave(spinlock_t *lk) {
+    unsigned long flags = irq_save();
+    spin_lock(lk);
+    return flags;
+}
+
+static inline void spin_unlock_irqrestore(spinlock_t *lk, unsigned long flags) {
+    spin_unlock(lk);
+    irq_restore(flags);
+}
+
 // ---- SMP init ----
 
 // Initialize and wake secondary cores
@@ -36,12 +61,12 @@ static inline unsigned int smp_core_id(void) {
 typedef struct {
     volatile unsigned int online;
     volatile unsigned long ticks;
-    volatile unsigned long tasks_run;
+    volatile unsigned long tasks_run;   // Times this core switched to a new task
 } core_info_t;
 
 core_info_t *smp_get_core_info(unsigned int core_id);
 
-// Global scheduler lock
+// Protects the task pool, the ready queue and every task's state
 extern spinlock_t scheduler_lock;
 
 #endif // SMP_H

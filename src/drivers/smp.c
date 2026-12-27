@@ -9,6 +9,7 @@
 #include "timer.h"
 #include "gic.h"
 #include "mmu.h"
+#include "task.h"
 
 // ---- Spinlock implementation (ARMv8 exclusives) ----
 
@@ -66,41 +67,21 @@ unsigned long smp_shared_mair;
 // ---- Secondary core C entry point (called from smp_entry.S) ----
 
 void secondary_core_main(unsigned int core_id) {
-    // Set up this core's timer
+    // From here on, this context is the core's idle task
+    scheduler_init_core(core_id);
+
+    // The timer interrupt (PPI 30) has a separate enable bit on each core
+    gic_init_core();
+    gic_enable_interrupt(30);
+    gic_enable_timer_irq_core(core_id);
     timer_init(100);
 
-    // Enable timer IRQ routing for this core
-    gic_enable_timer_irq_core(core_id);
-
-    // Enable GIC CPU interface for this core
-    gic_init_core();
-
-    // Mark online
     cores[core_id].online = 1;
-    cores[core_id].ticks = 0;
-    cores[core_id].tasks_run = 0;
 
-    // On QEMU raspi4b, the ARM local peripheral timer IRQ only wakes
-    // core 0 via interrupt. Secondary cores poll the timer ISTATUS bit.
-    // This is functionally equivalent — we check, re-arm, and run the
-    // scheduler on each tick.
-    while (1) {
-        asm volatile("yield");  // Hint: let other HW threads run
-        unsigned long ctl;
-        asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
-        if (ctl & 0x4) {  // ISTATUS = timer expired
-            // Re-arm timer
-            unsigned long interval = timer_get_frequency();
-            interval = (interval / 1000) * 100;
-            asm volatile("msr cntp_tval_el0, %0" :: "r"(interval));
-
-            // Update per-core stats
-            cores[core_id].ticks++;
-
-            // Run scheduler if enabled
-            // (For now secondary cores just idle — task migration comes next)
-        }
-    }
+    // Each tick runs the scheduler, which switches to a task if one is ready
+    asm volatile("msr daifclr, #2");
+    while (1)
+        asm volatile("wfi");
 }
 
 // ---- External assembly entry point ----

@@ -5,6 +5,7 @@
 // Each core has its own physical timer (cntp_tval_el0, cntp_ctl_el0).
 
 #include "timer.h"
+#include "smp.h"
 
 // Global tick counter (incremented by core 0 only for system uptime)
 static volatile unsigned long tick_count = 0;
@@ -40,8 +41,9 @@ void timer_init(unsigned int interval_ms) {
 }
 
 void timer_handle_irq(void) {
-    // Increment system tick count (only meaningful as aggregate)
-    tick_count++;
+    // Every core gets this interrupt, but only core 0 keeps system time
+    if (smp_core_id() == 0)
+        tick_count++;
 
     // Re-arm this core's timer
     // Read interval from the shared variable (set by timer_init)

@@ -4,8 +4,8 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 
 ## Features
 
-* ✅ **Multi-core SMP** — all 4 Cortex-A72 cores active with per-core timers and spinlocks
-* ✅ **Preemptive scheduler** — round-robin with 100ms quantum, trapframe-based context switching
+* ✅ **Multi-core SMP** — tasks run in parallel on all 4 Cortex-A72 cores, with per-core timers and spinlocks
+* ✅ **Preemptive scheduler** — round-robin across all cores with 100ms quantum, trapframe-based context switching
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -109,7 +109,7 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `info` | System info (CPU, cores, memory) |
 | `time` | Show uptime |
 | `clear` | Clear screen |
-| `cpus` | Per-core status and tick counts |
+| `cpus` | Per-core status, tick counts and current task |
 | `mmu` | MMU/cache register dump |
 | `mem` | Memory statistics |
 | `history` | Command history |
@@ -120,6 +120,7 @@ The prompt shows the current directory (`rpi4:/path>`).
 |---------|-------------|
 | `ps` | List all tasks |
 | `spawn` | Launch demo tasks (counter + spinner) |
+| `burn` | Launch 3 CPU-heavy tasks that run in parallel |
 | `kill ID` | Terminate a task by ID |
 | `top` | Live task monitor (any key to exit) |
 | `memtest` | Launch memory stress test |
@@ -162,17 +163,20 @@ rpi4:/> info
 Raspberry Pi 4 Bare Metal OS
 CPU: ARM Cortex-A72 (ARMv8-A) x 4 cores
 Timer: 62500000 Hz
-Scheduler: preemptive round-robin (100ms quantum)
+Scheduler: preemptive round-robin on all cores (100ms quantum)
 Max tasks: 8
 Memory: 62 MB free / 64 MB total
 
+rpi4:/> burn
+Spawning 3 CPU-heavy tasks (see 'cpus' and 'ps')...
+
 rpi4:/> cpus
-CORE  STATUS   TICKS
-----  ------   -----
-  0    online   412  <-- you
-  1    online   410
-  2    online   411
-  3    online   410
+CORE  STATUS   TICKS     SWITCHES  TASK
+----  ------   -----     --------  ----
+  0    online   15        1         burn
+  1    online   15        1         shell  <-- you
+  2    online   15        1         burn
+  3    online   15        1         burn
 
 rpi4:/> mkdir docs
 rpi4:/> cd docs
@@ -187,11 +191,11 @@ Hello from bare metal!
 rpi4:/docs> spawn
 Spawning 'counter' and 'spinner'...
 rpi4:/docs> ps
-ID  NAME            STATE
---  ----            -----
-0   shell           RUNNING <-- current
-1   counter         BLOCKED
-2   spinner         BLOCKED
+ID  NAME            STATE       CORE
+--  ----            -----       ----
+0   shell           RUNNING     0 <-- current
+1   counter         BLOCKED     -
+2   spinner         BLOCKED     -
 ```
 
 ## How It Works
@@ -202,13 +206,17 @@ ID  NAME            STATE
 2. **kernel_main()** — Initializes memory allocator, MMU, filesystem, GIC, timer, scheduler
 3. **smp_init()** — Writes entry point to spin table addresses (0xE0/0xE8/0xF0), sends SEV
 4. **smp_entry.S** — Secondary cores drop EL2→EL1, enable MMU with shared page tables, set per-core stacks
-5. **secondary_core_main()** — Each core configures its timer and enters a polling loop
+5. **secondary_core_main()** — Each core enables its timer interrupt and becomes its own idle task until the scheduler gives it work
 
 ### Multi-Core Architecture
 
-All 4 Cortex-A72 cores are active. Core 0 runs the shell and handles IRQ-driven preemptive scheduling. Cores 1-3 run independent timer polling loops. Shared data is protected by ARMv8 spinlocks (LDAXR/STLXR with WFE/SEV).
+All 4 Cortex-A72 cores run tasks from one shared ready queue. Each core has its own timer interrupt (GIC PPI 30, enabled separately on every core). On each tick a core puts its current task back in the queue and takes the next ready one, so a task can move between cores. A core with nothing to run switches to its own idle task and sleeps in `wfi`.
 
-QEMU's raspi4b only delivers timer IRQs to core 0 via the ARM Local Peripherals. Secondary cores poll the timer's ISTATUS bit instead — functionally equivalent.
+* **Current task** — kept in `TPIDR_EL1`, which every core has its own copy of
+* **IRQ stacks** — the interrupt handler runs on a per-core stack, so another core can resume the interrupted task as soon as the scheduler lock is released
+* **Uptime** — only core 0 advances the system tick count
+* **Locks** — ARMv8 spinlocks (LDAXR/STXR with WFE/SEV) protect the scheduler, the memory allocator and UART output. They are held with interrupts masked, so a task can't be switched out or killed while holding one
+* **Not locked yet** — the filesystem, which only the shell uses
 
 ### Memory Layout
 

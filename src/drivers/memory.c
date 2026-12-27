@@ -7,6 +7,7 @@
 
 #include "memory.h"
 #include "uart.h"
+#include "smp.h"
 
 #define MANAGED_SIZE    (64UL * 1024 * 1024)
 #define MANAGED_PAGES   (MANAGED_SIZE / PAGE_SIZE)
@@ -14,6 +15,9 @@
 
 // Place bitmap at 1MB — safely above kernel region
 #define BITMAP_ADDR     0x100000UL
+
+// Protects the bitmap, the heap and the free list
+static spinlock_t memory_lock = SPINLOCK_INIT;
 
 static unsigned char *page_bitmap = (unsigned char *)BITMAP_ADDR;
 
@@ -100,7 +104,9 @@ void memory_init(void) {
 
 void *page_alloc(void) { return page_alloc_n(1); }
 
-void *page_alloc_n(unsigned int count) {
+// The _locked functions expect the caller to hold memory_lock
+
+static void *page_alloc_n_locked(unsigned int count) {
     if (count == 0) return 0;
     unsigned long i = 0;
     while (i + count <= total_pages) {
@@ -116,9 +122,16 @@ void *page_alloc_n(unsigned int count) {
     return 0;
 }
 
+void *page_alloc_n(unsigned int count) {
+    unsigned long flags = spin_lock_irqsave(&memory_lock);
+    void *p = page_alloc_n_locked(count);
+    spin_unlock_irqrestore(&memory_lock, flags);
+    return p;
+}
+
 void page_free(void *addr) { page_free_n(addr, 1); }
 
-void page_free_n(void *addr, unsigned int count) {
+static void page_free_n_locked(void *addr, unsigned int count) {
     unsigned long page = (unsigned long)addr / PAGE_SIZE;
     if (page < first_free_page) return;
     unsigned long local = page - first_free_page;
@@ -127,14 +140,20 @@ void page_free_n(void *addr, unsigned int count) {
     }
 }
 
-void *kmalloc(unsigned long size) {
+void page_free_n(void *addr, unsigned int count) {
+    unsigned long flags = spin_lock_irqsave(&memory_lock);
+    page_free_n_locked(addr, count);
+    spin_unlock_irqrestore(&memory_lock, flags);
+}
+
+static void *kmalloc_locked(unsigned long size) {
     if (size == 0) return 0;
     size = (size + 15) & ~15UL;
     unsigned long total = size + HEADER_SIZE;
 
     if (size > PAGE_SIZE / 2) {
         unsigned int pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
-        void *p = page_alloc_n(pages);
+        void *p = page_alloc_n_locked(pages);
         if (!p) return 0;
         block_header_t *hdr = (block_header_t *)p;
         hdr->size = size; hdr->magic = BLOCK_MAGIC; hdr->next = 0; hdr->is_page_alloc = pages;
@@ -154,7 +173,7 @@ void *kmalloc(unsigned long size) {
 
     if (heap_brk + total > heap_end) {
         unsigned int pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
-        void *p = page_alloc_n(pages);
+        void *p = page_alloc_n_locked(pages);
         if (!p) return 0;
         block_header_t *hdr = (block_header_t *)p;
         hdr->size = size; hdr->magic = BLOCK_MAGIC; hdr->next = 0; hdr->is_page_alloc = pages;
@@ -167,13 +186,29 @@ void *kmalloc(unsigned long size) {
     return (void *)((unsigned char *)hdr + HEADER_SIZE);
 }
 
+void *kmalloc(unsigned long size) {
+    unsigned long flags = spin_lock_irqsave(&memory_lock);
+    void *p = kmalloc_locked(size);
+    spin_unlock_irqrestore(&memory_lock, flags);
+    return p;
+}
+
 void kfree(void *ptr) {
     if (!ptr) return;
+    unsigned long flags = spin_lock_irqsave(&memory_lock);
     block_header_t *hdr = (block_header_t *)((unsigned char *)ptr - HEADER_SIZE);
-    if (hdr->magic != BLOCK_MAGIC) { uart_puts("[kfree] bad magic\n"); return; }
-    hdr->magic = 0;
-    if (hdr->is_page_alloc > 0) { page_free_n((void *)hdr, hdr->is_page_alloc); return; }
-    hdr->next = free_list; free_list = hdr;
+    int valid = (hdr->magic == BLOCK_MAGIC);
+    if (valid) {
+        hdr->magic = 0;
+        if (hdr->is_page_alloc > 0) {
+            page_free_n_locked((void *)hdr, hdr->is_page_alloc);
+        } else {
+            hdr->next = free_list;
+            free_list = hdr;
+        }
+    }
+    spin_unlock_irqrestore(&memory_lock, flags);
+    if (!valid) uart_puts("[kfree] bad magic\n");
 }
 
 unsigned long memory_get_total_pages(void) { return total_pages; }

@@ -1,6 +1,7 @@
 // uart.c - UART driver for Raspberry Pi 4
 
 #include "uart.h"
+#include "smp.h"
 
 // UART0 memory-mapped registers for Raspberry Pi 4
 #define MMIO_BASE       0xFE000000  // Pi 4 peripheral base
@@ -56,30 +57,82 @@ void uart_init(void) {
     *UART0_CR = (1 << 0) | (1 << 8) | (1 << 9);
 }
 
+// ---- Output lock ----
+// Keeps output from different cores from mixing. The core that holds it can
+// take it again, so a caller can lock a whole line and still use uart_puts().
+
+static spinlock_t tx_lock = SPINLOCK_INIT;
+static volatile int tx_owner = -1;      // Core holding tx_lock, or -1
+static int tx_depth = 0;
+static unsigned long tx_flags;
+
+// Exclusive load/store isn't reliable on real hardware until the MMU is on.
+// Only core 0 is running before that, so no lock is needed.
+static int locks_usable(void) {
+    unsigned long sctlr;
+    asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    return sctlr & 1;
+}
+
+void uart_lock(void) {
+    if (!locks_usable()) return;
+    unsigned long flags = irq_save();
+    int core = smp_core_id();
+    if (tx_owner != core) {
+        spin_lock(&tx_lock);
+        tx_owner = core;
+        tx_flags = flags;
+    }
+    tx_depth++;
+}
+
+void uart_unlock(void) {
+    if (!locks_usable()) return;
+    if (--tx_depth > 0) return;
+    unsigned long flags = tx_flags;
+    tx_owner = -1;
+    spin_unlock(&tx_lock);
+    irq_restore(flags);
+}
+
+// For a core that is about to halt: let go of the lock however deep it is held
+void uart_lock_abandon(void) {
+    if (tx_owner != (int)smp_core_id()) return;
+    tx_depth = 0;
+    tx_owner = -1;
+    spin_unlock(&tx_lock);
+}
+
 // Send a character via UART
 void uart_putc(unsigned char c) {
+    uart_lock();
     // Wait for UART to become ready to transmit
     while(*UART0_FR & UART_FR_TXFF) { }
     *UART0_DR = c;
+    uart_unlock();
 }
 
 // Send a string via UART
 void uart_puts(const char* str) {
+    uart_lock();
     while(*str) {
         if(*str == '\n') {
             uart_putc('\r');  // Add carriage return for newlines
         }
         uart_putc(*str++);
     }
+    uart_unlock();
 }
 
 // Print a number in hexadecimal
 void uart_put_hex(unsigned long value) {
     const char hex_chars[] = "0123456789ABCDEF";
+    uart_lock();
     uart_puts("0x");
     for(int i = 60; i >= 0; i -= 4) {
         uart_putc(hex_chars[(value >> i) & 0xF]);
     }
+    uart_unlock();
 }
 
 // Print a number in decimal
@@ -97,9 +150,11 @@ void uart_put_dec(unsigned long value) {
         value /= 10;
     }
     
+    uart_lock();
     while(i > 0) {
         uart_putc(buffer[--i]);
     }
+    uart_unlock();
 }
 
 // Check if data is available to read
