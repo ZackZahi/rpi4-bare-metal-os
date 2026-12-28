@@ -6,14 +6,19 @@
 // pointer to switch to a different task's stack. On return, we
 // restore from whatever SP the C handler gave us.
 //
-// Trapframe layout (34 x 8 = 272 bytes):
+// A system call or fault in user mode (EL0) saves the same trapframe, but stays
+// on the process's kernel stack: SP_EL1, which the CPU switches to by itself.
+//
+// Trapframe layout (36 x 8 = 288 bytes):
 //   sp[0]  = x0
 //   sp[1]  = x1
 //   ...
 //   sp[30] = x30
 //   sp[31] = ELR_EL1  (return address)
 //   sp[32] = SPSR_EL1 (saved processor state)
-//   sp[33] = padding   (keep 16-byte alignment)
+//   sp[33] = SP_EL0    (user mode's stack pointer)
+//   sp[34] = TPIDR_EL0 (a register that user mode can use freely)
+//   sp[35] = padding   (keep 16-byte alignment)
 
 .section ".text.vectors"
 
@@ -41,9 +46,11 @@ vectors:
     FATAL 6             // FIQ
     FATAL 7             // SError
 
-    // Lower EL using AArch64
-    FATAL 8
-    FATAL 9
+    // Lower EL using AArch64  <-- user mode
+    .align 7
+    b       user_entry  // Synchronous: system call or fault
+    .align 7
+    b       irq_entry   // IRQ
     FATAL 10
     FATAL 11
 
@@ -72,8 +79,8 @@ hang:
 
 // ---- Trapframe save ----
 .macro SAVE_REGS
-    // Allocate trapframe (34 * 8 = 272 bytes)
-    sub     sp, sp, #272
+    // Allocate trapframe (36 * 8 = 288 bytes)
+    sub     sp, sp, #288
 
     // Save general-purpose registers
     stp     x0,  x1,  [sp, #(0*8)]
@@ -92,6 +99,18 @@ hang:
     stp     x26, x27, [sp, #(26*8)]
     stp     x28, x29, [sp, #(28*8)]
     str     x30,       [sp, #(30*8)]
+
+    // User mode's registers that the kernel itself doesn't use
+    mrs     x0, sp_el0
+    mrs     x1, tpidr_el0
+    stp     x0, x1, [sp, #(33*8)]
+.endm
+
+// Save where the exception came from
+.macro SAVE_RETURN_STATE
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
+    stp     x0, x1, [sp, #(31*8)]
 .endm
 
 // Move to this core's own IRQ stack (uses x1, x2). Once the scheduler lets
@@ -109,17 +128,24 @@ hang:
 // ---- IRQ entry point ----
 irq_entry:
     SAVE_REGS
-
-    // Save ELR_EL1 and SPSR_EL1
-    mrs     x0, elr_el1
-    mrs     x1, spsr_el1
-    stp     x0, x1, [sp, #(31*8)]
+    SAVE_RETURN_STATE
 
     // Call C handler: irq_handler_c(sp)
     // x0 = pointer to trapframe (also current SP)
     mov     x0, sp
     USE_IRQ_STACK
     bl      irq_handler_c
+    b       resume_task
+
+// ---- System call or fault in user mode ----
+// Not on the IRQ stack: a system call can sleep, so what it was doing has to
+// stay on the process's own kernel stack.
+user_entry:
+    SAVE_REGS
+    SAVE_RETURN_STATE
+    mov     x0, sp
+    bl      user_exception_c        // Returns with IRQs off
+    mov     x0, sp
     b       resume_task
 
 // ---- void sched_switch(void) ----
@@ -151,6 +177,9 @@ resume_task:
     ldp     x0, x1, [sp, #(31*8)]
     msr     elr_el1, x0
     msr     spsr_el1, x1
+    ldp     x0, x1, [sp, #(33*8)]
+    msr     sp_el0, x0
+    msr     tpidr_el0, x1
 
     // Restore general-purpose registers
     ldp     x0,  x1,  [sp, #(0*8)]
@@ -171,7 +200,7 @@ resume_task:
     ldr     x30,       [sp, #(30*8)]
 
     // Deallocate trapframe
-    add     sp, sp, #272
+    add     sp, sp, #288
 
     // Return from exception
     eret

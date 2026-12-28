@@ -11,6 +11,9 @@
 // vectors.S restores from it and does eret, execution starts at the
 // task's entry point.
 //
+// A process is a task that runs in user mode. Its kernel stack (task->stack) is
+// only used while the kernel handles an interrupt, system call or fault for it.
+//
 // A task that has to wait (sleep, mutex, message queue) doesn't need an IRQ:
 // it calls sched_switch() in vectors.S, which saves the same trapframe and
 // goes straight to the next task.
@@ -35,9 +38,10 @@
 #include "smp.h"
 #include "gic.h"
 #include "vm.h"
+#include "memory.h"
 
-// Trapframe size: 34 unsigned longs (x0-x30, ELR, SPSR, padding)
-#define TRAPFRAME_SIZE 34
+// Trapframe size: 36 unsigned longs (x0-x30, ELR, SPSR, SP_EL0, TPIDR_EL0, padding)
+#define TRAPFRAME_SIZE 36
 
 static task_t task_pool[MAX_TASKS];
 static task_t idle_tasks[NUM_CORES];
@@ -107,7 +111,9 @@ static void task_exit_trampoline(void) {
 }
 
 // ---- Build fake trapframe for a new task ----
-static void init_task_trapframe(task_t *task, void (*entry_point)(void)) {
+// user_stack: where a process's stack starts in its private memory, or 0 for a
+// task that runs in kernel mode
+static void init_task_trapframe(task_t *task, unsigned long entry_point, unsigned long user_stack) {
     unsigned long *top = &task->stack[1024];
     top = (unsigned long *)((unsigned long)top & ~0xFUL);
 
@@ -116,9 +122,14 @@ static void init_task_trapframe(task_t *task, void (*entry_point)(void)) {
     for (int i = 0; i < TRAPFRAME_SIZE; i++)
         tf[i] = 0;
 
-    tf[30] = (unsigned long)task_exit_trampoline;  // x30 (LR)
-    tf[31] = (unsigned long)entry_point;           // ELR_EL1
-    tf[32] = 0x5;                                  // SPSR_EL1 = EL1h, IRQs enabled
+    tf[31] = entry_point;                          // ELR_EL1
+    if (user_stack) {
+        tf[32] = 0x0;                              // SPSR_EL1 = EL0, IRQs enabled
+        tf[33] = user_stack;                       // SP_EL0
+    } else {
+        tf[30] = (unsigned long)task_exit_trampoline;  // x30 (LR)
+        tf[32] = 0x5;                              // SPSR_EL1 = EL1h, IRQs enabled
+    }
 
     task->sp = (unsigned long)tf;
 }
@@ -174,7 +185,7 @@ void scheduler_init(void) {
 
     // Core 0's own context is the shell, so its idle task starts from scratch
     init_idle_task(0);
-    init_task_trapframe(&idle_tasks[0], idle_loop);
+    init_task_trapframe(&idle_tasks[0], (unsigned long)idle_loop, 0);
 }
 
 // Adopt a secondary core's current context as its idle task
@@ -185,8 +196,9 @@ void scheduler_init_core(unsigned int core_id) {
     set_current_task(&idle_tasks[core_id]);
 }
 
-// space: the task's private memory, or 0. Returns 0, or -1 if there is no room.
-static int create_task(void (*entry_point)(void), const char *name, vm_space_t *space) {
+// space: the private memory of a process, or 0 for a task in kernel mode.
+// Returns the task's ID, or -1 if there is no room.
+static int create_task(unsigned long entry_point, const char *name, vm_space_t *space) {
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
 
     // A task killed while running stays on its stack until its core stops it
@@ -203,30 +215,51 @@ static int create_task(void (*entry_point)(void), const char *name, vm_space_t *
         return -1;
     }
 
-    task->id = next_task_id++;
+    int id = next_task_id++;
+    task->id = id;
     task->state = TASK_READY;
     task->mutexes_held = 0;
     task->kill_pending = 0;
     task->space = space;
     strcpy_local(task->name, name);
 
-    init_task_trapframe(task, entry_point);
+    init_task_trapframe(task, entry_point, space ? PROCESS_END : 0);
     sched_wake(task);
 
     spin_unlock_irqrestore(&scheduler_lock, flags);
-    return 0;
+    return id;
 }
 
 void task_create(void (*entry_point)(void), const char *name) {
-    create_task(entry_point, name, 0);
+    create_task((unsigned long)entry_point, name, 0);
 }
 
-int process_create(void (*entry_point)(void), const char *name, unsigned int pages) {
+// Put a program in a new address space. Returns 0, or -1 if memory ran out.
+static int load_program(vm_space_t *space, const program_t *program) {
+    const program_header_t *header = program->image;
+    unsigned int code_pages = (header->code_end - PROCESS_BASE) / PAGE_SIZE;
+    unsigned int data_pages = (header->data_end - header->code_end + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    if (vm_alloc(space, PROCESS_BASE, code_pages, VM_CODE) != 0 ||
+        vm_alloc(space, header->code_end, data_pages, VM_DATA) != 0 ||
+        vm_alloc(space, PROCESS_END - USER_STACK_PAGES * PAGE_SIZE,
+                 USER_STACK_PAGES, VM_DATA) != 0)
+        return -1;
+
+    vm_copy(space, (void *)PROCESS_BASE, 0, program->image,
+            program->image_end - (const unsigned char *)program->image);
+    vm_code_written(space, PROCESS_BASE, code_pages);
+    return 0;
+}
+
+int process_create(const program_t *program) {
+    const char *name = program->name;
     vm_space_t *space = vm_create();
     if (space) {
-        if (vm_alloc(space, PROCESS_BASE, pages) == 0 &&
-            create_task(entry_point, name, space) == 0)
-            return 0;
+        if (load_program(space, program) == 0) {
+            int id = create_task(program->image->entry, name, space);
+            if (id >= 0) return id;
+        }
         vm_destroy(space);
     }
     uart_lock();
@@ -463,43 +496,5 @@ void task_exit(void) {
         uart_unlock();
     }
     sched_lock("task_exit");
-    sched_die();
-}
-
-// If it had IRQs on and holds no mutex, task_kill() could have stopped it at this
-// very point, so it is safe to do it now. spsr_el1 still has the state from
-// before the exception.
-void process_fault_exit(void) {
-    task_t *self = get_current_task();
-    unsigned long spsr;
-    asm volatile("mrs %0, spsr_el1" : "=r"(spsr));
-    if (!self || !self->space || (spsr & (1 << 7)) || self->mutexes_held)
-        return;
-
-    unsigned long esr, elr, far;
-    asm volatile("mrs %0, esr_el1" : "=r"(esr));
-    asm volatile("mrs %0, elr_el1" : "=r"(elr));
-    asm volatile("mrs %0, far_el1" : "=r"(far));
-    unsigned long ec = (esr >> 26) & 0x3F;
-
-    uart_lock();
-    uart_puts("[vm] process '");
-    uart_puts(self->name);
-    uart_puts("' (task ");
-    uart_put_dec(self->id);
-    if (ec == 0x21 || ec == 0x25) {     // Instruction or data abort
-        uart_puts(") used address ");
-        uart_put_hex(far);
-        uart_puts(", which it may not");
-    } else {
-        uart_puts(") caused an exception, ESR ");
-        uart_put_hex(esr);
-    }
-    uart_puts(". Stopped at PC ");
-    uart_put_hex(elr);
-    uart_puts("\n");
-    uart_unlock();
-
-    spin_lock(&scheduler_lock);
     sched_die();
 }

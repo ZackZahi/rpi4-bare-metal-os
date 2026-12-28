@@ -98,6 +98,9 @@ void mmu_init(void) {
     // SH0 = 11   → Inner shareable
     // TG0 = 00   → 4KB granule
     // T1SZ = 16  → (same for TTBR1, though we don't use it)
+    // EPD1 = 1   → Addresses that would use TTBR1 (0xFFFF...) always fault.
+    //              Otherwise a program could use whatever is at physical
+    //              address 0 as if it were a page table.
     // IPS = 010  → 40-bit physical address space (1TB)
     unsigned long tcr = (16UL << 0)   |  // T0SZ = 16
                         (1UL  << 8)   |  // IRGN0 = write-back
@@ -105,6 +108,7 @@ void mmu_init(void) {
                         (3UL  << 12)  |  // SH0 = inner shareable
                         (0UL  << 14)  |  // TG0 = 4KB
                         (16UL << 16)  |  // T1SZ = 16
+                        (1UL  << 23)  |  // EPD1 = no TTBR1 lookups
                         (2UL  << 32);    // IPS = 40-bit PA
     asm volatile("msr tcr_el1, %0" :: "r"(tcr));
 
@@ -224,5 +228,5 @@ void mmu_dump_config(void) {
 
     uart_puts("\nPage tables: ");
     uart_put_dec(4 * 4);
-    uart_puts(" KB (4 tables x 4KB), plus at least 16 KB per process\n");
+    uart_puts(" KB (4 tables x 4KB), plus 24 KB per process\n");
 }

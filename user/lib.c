@@ -1,0 +1,66 @@
+// lib.c - Small library linked into every user program
+
+#include "user.h"
+
+typedef struct {
+    char text[128];
+    unsigned int used;
+} line_t;
+
+static void flush(line_t *line) {
+    write(1, line->text, line->used);
+    line->used = 0;
+}
+
+static void put(line_t *line, char c) {
+    if (line->used == sizeof(line->text))
+        flush(line);
+    line->text[line->used++] = c;
+}
+
+static void put_number(line_t *line, unsigned long value, unsigned int base) {
+    char digits[20];
+    int n = 0;
+    do {
+        digits[n++] = "0123456789ABCDEF"[value % base];
+        value /= base;
+    } while (value);
+    while (n > 0)
+        put(line, digits[--n]);
+}
+
+void printf(const char *format, ...) {
+    line_t line;
+    line.used = 0;
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+
+    for (; *format; format++) {
+        if (*format != '%') {
+            put(&line, *format);
+            continue;
+        }
+        format++;
+        if (*format == 's') {
+            for (const char *s = __builtin_va_arg(args, const char *); *s; s++)
+                put(&line, *s);
+        } else if (*format == 'd') {
+            long value = __builtin_va_arg(args, int);
+            if (value < 0) put(&line, '-');
+            put_number(&line, value < 0 ? -value : value, 10);
+        } else if (*format == 'u') {
+            put_number(&line, __builtin_va_arg(args, unsigned int), 10);
+        } else if (*format == 'p') {
+            put(&line, '0');
+            put(&line, 'x');
+            put_number(&line, (unsigned long)__builtin_va_arg(args, void *), 16);
+        } else if (*format == '%') {
+            put(&line, '%');
+        } else {
+            break;      // Not supported, or a % at the end
+        }
+    }
+
+    __builtin_va_end(args);
+    flush(&line);
+}

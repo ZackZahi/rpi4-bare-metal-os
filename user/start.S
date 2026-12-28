@@ -1,0 +1,10 @@
+// start.S - First code of every user program. The kernel has set up the stack.
+
+#include "syscall.h"
+
+.global _start
+_start:
+    bl      main
+    // main's return value is in x0, where exit() expects its code
+    mov     x8, #SYS_EXIT
+    svc     #0

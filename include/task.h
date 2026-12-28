@@ -3,6 +3,8 @@
 #ifndef TASK_H
 #define TASK_H
 
+#include "program.h"
+
 #define MAX_TASKS 8
 
 typedef enum {
@@ -23,7 +25,7 @@ typedef struct {
 
 typedef struct task {
     unsigned long sp;
-    unsigned long stack[1024];  // 8KB stack
+    unsigned long stack[1024];  // 8KB stack. For a process, only kernel code uses it.
     volatile task_state_t state;
     volatile int cpu;           // Core whose registers/stack it is using, or -1
     unsigned int id;
@@ -43,9 +45,10 @@ void scheduler_init(void);                      // Core 0, before IRQs are on
 void scheduler_init_core(unsigned int core_id);  // Each secondary core
 void task_create(void (*entry_point)(void), const char *name);
 
-// Start a process: a task with private memory (see vm.h). It gets `pages`
-// zeroed pages at PROCESS_BASE, freed when it ends. Returns 0, or -1 on failure.
-int process_create(void (*entry_point)(void), const char *name, unsigned int pages);
+// Start a process: a task that runs a program in user mode, with its own copy
+// of it in private memory (see vm.h) that is freed when it ends. Returns the
+// task's ID, or -1 on failure.
+int process_create(const program_t *program);
 
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
@@ -78,10 +81,6 @@ void sched_wake(task_t *task);
 
 // End the current task. Doesn't return.
 void sched_die(void);
-
-// Stop the current task from an exception handler, if it is a process that can
-// be stopped safely. Otherwise returns.
-void process_fault_exit(void);
 
 // Task info
 task_t *get_current_task(void);  // Task running on the calling core

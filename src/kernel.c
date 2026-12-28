@@ -10,7 +10,8 @@
 #include "fs.h"
 #include "smp.h"
 #include "sync.h"
-#include "vm.h"
+#include "syscall.h"
+#include "program.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -69,10 +70,6 @@ void fatal_exception_c(unsigned long vector, unsigned long sp, unsigned long lr)
     static volatile int in_fatal[NUM_CORES];
     unsigned int core = smp_core_id();
     unsigned long esr, elr, far, spsr;
-
-    // A process that uses memory it doesn't have only takes itself down
-    if (vector == 4)
-        process_fault_exit();
 
     // If the report itself faults, stop instead of looping
     if (in_fatal[core]) {
@@ -193,7 +190,7 @@ static const char *commands[] = {
     "help", "time", "info", "clear", "ps", "spawn", "memtest",
     "mem", "alloc", "pgalloc", "pgfree", "kill", "top", "history", "mmu",
     "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "cat", "write", "rm", "cpus", "burn",
-    "sleep", "mutex", "queue", "procs", "fault",
+    "sleep", "mutex", "queue", "run", "procs", "fault",
     0
 };
 
@@ -514,38 +511,6 @@ static void task_receiver(void) {
     uart_puts("[receiver] finished\n");
 }
 
-// ---- Process demos ----
-
-// Two of these run at once, using the same address
-static void process_private(void) {
-    volatile unsigned long *value = (volatile unsigned long *)PROCESS_BASE;
-    task_t *self = get_current_task();
-
-    *value = self->id * 111;
-    task_sleep(500);    // Both have written by now
-
-    uart_lock();
-    uart_puts("[process ");
-    uart_put_dec(self->id);
-    uart_puts("] wrote ");
-    uart_put_dec(self->id * 111);
-    uart_puts(" at ");
-    uart_put_hex(PROCESS_BASE);
-    uart_puts(", reads back ");
-    uart_put_dec(*value);
-    uart_puts(" (physical ");
-    uart_put_hex((unsigned long)vm_kernel_address(self->space, (void *)value));
-    uart_puts(")\n");
-    uart_unlock();
-}
-
-// Has one private page, and writes just past it
-static void process_bad(void) {
-    volatile unsigned long *past_end = (volatile unsigned long *)(PROCESS_BASE + PAGE_SIZE);
-    *past_end = 1;
-    uart_puts("[bad] BUG: the write went through\n");
-}
-
 static void task_memtest(void) {
     uart_puts("[memtest] Allocating buffers...\n");
 
@@ -619,6 +584,7 @@ static void cmd_help(void) {
     uart_puts("  sleep MS      Sleep, then show how long it really took\n");
     uart_puts("  mutex [off]   3 tasks share a counter, with or without a mutex\n");
     uart_puts("  queue         One task sends messages to another\n");
+    uart_puts("  run [NAME]    Start a program in user mode, or list the programs\n");
     uart_puts("  procs         2 processes use the same address without a clash\n");
     uart_puts("  fault         A process uses memory it doesn't have and is stopped\n");
     uart_puts("  kill ID       Terminate a task by ID\n");
@@ -809,6 +775,32 @@ static int is_running(const char *name) {
             return 1;
         }
     return 0;
+}
+
+// Start a program in the background
+static void cmd_run(const char *name) {
+    for (const program_t *p = programs; p->name; p++) {
+        if (!str_eq(p->name, name)) continue;
+        // One line, or the new process's own output could end up inside it
+        int id = process_create(p);
+        if (id >= 0) {
+            uart_lock();
+            uart_puts("Started '");
+            uart_puts(name);
+            uart_puts("' as task ");
+            uart_put_dec(id);
+            uart_puts("\n");
+            uart_unlock();
+        }
+        return;
+    }
+    if (*name) uart_puts("No such program. ");
+    uart_puts("Programs:");
+    for (const program_t *p = programs; p->name; p++) {
+        uart_puts(" ");
+        uart_puts(p->name);
+    }
+    uart_puts("\n");
 }
 
 static void cmd_sleep(const char *arg) {
@@ -1049,15 +1041,19 @@ static void process_command(char *cmd) {
     if (str_eq(cmd, "mutex off")) { cmd_mutex(0); return; }
     if (str_eq(cmd, "queue"))     { cmd_queue(); return; }
 
+    if (str_eq(cmd, "run") || str_neq(cmd, "run ", 4) == 0) {
+        cmd_run(skip_arg(cmd, 3));
+        return;
+    }
     if (str_eq(cmd, "procs")) {
         uart_puts("2 processes each write a number at the same address...\n");
         for (int i = 0; i < 2; i++)
-            process_create(process_private, "private", 1);
+            cmd_run("private");
         return;
     }
     if (str_eq(cmd, "fault")) {
         uart_puts("A process writes outside its memory...\n");
-        process_create(process_bad, "bad", 1);
+        cmd_run("fault");
         return;
     }
 
@@ -1242,6 +1238,7 @@ void kernel_main(void) {
 
     uart_puts("Scheduler init...\n");
     scheduler_init();
+    user_mode_init_core();
     scheduler_enabled = 1;
 
     uart_puts("Waking secondary cores...\n");

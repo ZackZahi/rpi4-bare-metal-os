@@ -23,9 +23,11 @@
 static vm_space_t spaces[MAX_SPACES];
 static spinlock_t spaces_lock = SPINLOCK_INIT;  // Protects in_use
 
-// Private data page: readable and writable, also from user mode, never executable
+// Private pages. The kernel never runs what is in them (PXN), whatever the kind.
 #define PAGE_PRIVATE    (PT_VALID | PT_PAGE | PT_AF | PT_ATTR(MT_NORMAL) | PT_ISH | \
-                         PT_AP_RW_ALL | PT_NG | PT_PXN | PT_UXN)
+                         PT_NG | PT_PXN)
+#define PAGE_DATA       (PAGE_PRIVATE | PT_AP_RW_ALL | PT_UXN)
+#define PAGE_CODE       (PAGE_PRIVATE | PT_AP_RO_ALL)
 
 static void *alloc_zeroed_page(void) {
     unsigned long *page = page_alloc();
@@ -113,7 +115,7 @@ void vm_destroy(vm_space_t *space) {
     spin_unlock_irqrestore(&spaces_lock, flags);
 }
 
-int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages) {
+int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_t kind) {
     if (!space || (addr & (PAGE_SIZE - 1)) || addr < PROCESS_BASE ||
         addr >= PROCESS_END || pages > (PROCESS_END - addr) / PAGE_SIZE)
         return -1;
@@ -127,12 +129,24 @@ int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages) {
             break;
         }
         asm volatile("dsb ishst" ::: "memory");
-        *entry = (unsigned long)page | PAGE_PRIVATE;
+        *entry = (unsigned long)page | (kind == VM_CODE ? PAGE_CODE : PAGE_DATA);
         space->pages++;
     }
     asm volatile("dsb ishst\n"
                  "isb" ::: "memory");
     return result;
+}
+
+void vm_code_written(vm_space_t *space, unsigned long addr, unsigned int pages) {
+    // Write it from the data cache to RAM, where instructions are fetched from
+    for (; pages > 0; pages--, addr += PAGE_SIZE) {
+        void *page = vm_kernel_address(space, (void *)addr);
+        if (page) cache_clean_range(page, PAGE_SIZE);
+    }
+    // Then empty the instruction cache of every core
+    asm volatile("ic ialluis\n"
+                 "dsb ish\n"
+                 "isb" ::: "memory");
 }
 
 void vm_switch(vm_space_t *space) {
@@ -179,6 +193,29 @@ void vm_copy(vm_space_t *dst_space, void *dst,
         s += chunk;
         size -= chunk;
     }
+}
+
+int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size) {
+    vm_space_t *space = get_current_task()->space;
+    if (!space || user_src < PROCESS_BASE || user_src >= PROCESS_END ||
+        size > PROCESS_END - user_src)
+        return -1;
+
+    // Looking up each page ourselves means a missing one is an error here, not
+    // a fault in the kernel. The pages can't go away while we copy: only the
+    // process itself could change them, and it is waiting for us.
+    unsigned char *d = dst;
+    while (size > 0) {
+        const void *from = vm_kernel_address(space, (const void *)user_src);
+        if (!from) return -1;
+        unsigned long chunk = PAGE_SIZE - (user_src & (PAGE_SIZE - 1));
+        if (chunk > size) chunk = size;
+        vm_copy(0, d, 0, from, chunk);
+        d += chunk;
+        user_src += chunk;
+        size -= chunk;
+    }
+    return 0;
 }
 
 void vm_touch(const void *addr, unsigned long size) {

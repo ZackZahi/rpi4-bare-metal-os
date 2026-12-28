@@ -9,6 +9,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Sleep, mutexes and message queues** — waiting tasks use no CPU and wake up right away, not on the next tick
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
+* ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **Interactive shell** — command history, tab completion, line editing
@@ -36,6 +37,7 @@ rpi4-bare-metal-os/
 │   ├── context.S           - Context switch (trapframe-based)
 │   ├── smp_entry.S         - Secondary core trampoline (EL2→EL1, MMU, stack)
 │   ├── kernel.c            - Kernel main, IRQ handler, shell + commands
+│   ├── programs.S          - Puts the user programs in the kernel image
 │   └── drivers/
 │       ├── uart.c          - UART driver (input/output)
 │       ├── timer.c         - ARM Generic Timer (SMP-safe)
@@ -44,9 +46,15 @@ rpi4-bare-metal-os/
 │       ├── sync.c          - Mutexes and message queues
 │       ├── memory.c        - Page allocator + kmalloc heap
 │       ├── mmu.c           - MMU with identity-mapped page tables
-│       ├── vm.c           - Private memory for processes (page tables, 4KB pages)
+│       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
+│       ├── syscall.c       - System calls and faults from user mode
 │       ├── fs.c            - In-memory filesystem (ramfs)
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
+├── user/                   - Programs that run in user mode
+│   ├── start.S             - First code of every program: calls main(), then exit
+│   ├── user.h, lib.c       - System calls and printf
+│   ├── user.ld             - Linker script for programs
+│   └── hello.c, private.c, fault.c, snoop.c, spin.c
 ├── include/
 │   ├── uart.h
 │   ├── timer.h
@@ -56,6 +64,8 @@ rpi4-bare-metal-os/
 │   ├── memory.h
 │   ├── mmu.h
 │   ├── vm.h
+│   ├── syscall.h
+│   ├── program.h
 │   ├── fs.h
 │   └── smp.h
 ├── build/                  - Build artifacts
@@ -131,6 +141,8 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `mutex` | 3 tasks add to one shared total, protected by a mutex |
 | `mutex off` | The same without the mutex, so updates get lost |
 | `queue` | One task sends messages to another |
+| `run` | List the user programs |
+| `run NAME` | Start a program in user mode: `hello`, `private`, `fault`, `snoop` or `spin` |
 | `procs` | 2 processes use the same address without a clash |
 | `fault` | A process uses memory it doesn't have and is stopped |
 | `kill ID` | Terminate a task by ID |
@@ -241,15 +253,24 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the shell. Until then the shell is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
 * **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
-### Processes
+### Processes and User Mode
 
-A process is a task with its own page tables, started with `process_create(entry, name, pages)`. Addresses below 512GB are the kernel's and the same for everyone. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own zeroed memory.
+A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code (read-only), variables, and a 16KB stack at the very end.
 
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid` and `yield`
+* **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`), so a program can't make the kernel read something for it
+* **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
+* **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
-* **Bad address** — if a process causes a fault, only that process is stopped. If it held a spinlock or mutex at that moment, the core halts with a report instead, because the data they protect may be half changed
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults
-* **Message queues** — messages can be sent from and received into private memory. Mutexes and queues themselves must be in kernel memory
-* **Not yet** — processes still run in kernel mode (EL1), so one can still reach the kernel's memory, and through it all of RAM, by using a kernel address. Their code and stack are in kernel memory too. The page tables already deny kernel memory to user mode (EL0), which will enforce this
+* **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
+
+### Adding a Program
+
+1. Write `user/NAME.c` with a `main()`. It can use what is in `user/user.h`
+2. Add `NAME` to `USER_PROGRAMS` in the `Makefile`
+3. Add `PROGRAM NAME` to `src/programs.S`
+4. `make run`, then `run NAME`
 
 ### Memory Layout
 
@@ -276,7 +297,7 @@ A process is a task with its own page tables, started with `process_create(entry
 
 * **Architecture**: ARMv8-A (AArch64)
 * **CPU**: Cortex-A72 × 4 cores
-* **Execution Level**: EL1 (drops from EL2 at boot)
+* **Execution Level**: EL1 for the kernel (drops from EL2 at boot), EL0 for programs
 * **UART**: PL011, 115200 baud, 8N1
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 8 tasks

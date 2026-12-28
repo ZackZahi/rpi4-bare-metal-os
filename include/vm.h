@@ -8,15 +8,19 @@
 // So the same private address leads to different physical memory in each
 // process, and a process has no private address for another one's memory.
 //
-// Processes still run in kernel mode (EL1), so nothing stops one from using a
-// kernel address on purpose. The kernel's pages are already marked as off
-// limits for user mode (EL0), which will enforce it.
+// Processes run in user mode (EL0), and the kernel's pages are marked as off
+// limits for it. A process that uses one is stopped. While the kernel handles a
+// system call, it can reach both parts.
 
 #ifndef VM_H
 #define VM_H
 
 #define PROCESS_BASE    0x8000000000UL      // 512GB: entry 1 of the L0 table
 #define PROCESS_END     0x10000000000UL
+
+// A process's stack is at the very end. The addresses below it are unused, so
+// a stack that grows too big causes a fault.
+#define USER_STACK_PAGES 4
 
 typedef struct vm_space {
     unsigned long *l0;      // Top-level page table
@@ -33,11 +37,21 @@ vm_space_t *vm_create(void);
 // Free an address space and all its private memory. No core may be using it.
 void vm_destroy(vm_space_t *space);
 
+typedef enum {
+    VM_DATA,    // The process can read and write it, but not run it
+    VM_CODE     // The process can read and run it, but not write it
+} vm_kind_t;
+
 // Give a space zeroed private memory at a page-aligned address. Returns 0, or
 // -1 if the address is wrong, already in use, or memory ran out (pages added
 // before that stay until vm_destroy). Only the process itself may call this
 // for its own space, or whoever created it, before it starts.
-int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages);
+int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_t kind);
+
+// Call after writing instructions to VM_CODE pages (with vm_copy), before the
+// process starts. Cores keep instructions in a cache of their own, which
+// doesn't notice writes.
+void vm_code_written(vm_space_t *space, unsigned long addr, unsigned int pages);
 
 // Use this address space on the calling core
 void vm_switch(vm_space_t *space);
@@ -49,6 +63,11 @@ void *vm_kernel_address(vm_space_t *space, const void *addr);
 // Copy between address spaces
 void vm_copy(vm_space_t *dst_space, void *dst,
              vm_space_t *src_space, const void *src, unsigned long size);
+
+// For system calls: copy from an address that the current process gave us.
+// Returns 0, or -1 if any of it isn't the process's own memory (then only part
+// may have been copied).
+int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size);
 
 // Read from every page of a buffer, so that a bad address faults here and not
 // later, when the caller holds a spinlock

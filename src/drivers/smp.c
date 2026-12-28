@@ -10,6 +10,7 @@
 #include "gic.h"
 #include "mmu.h"
 #include "task.h"
+#include "syscall.h"
 
 // ---- Spinlock implementation (ARMv8 exclusives) ----
 
@@ -69,6 +70,7 @@ unsigned long smp_shared_mair;
 void secondary_core_main(unsigned int core_id) {
     // From here on, this context is the core's idle task
     scheduler_init_core(core_id);
+    user_mode_init_core();
 
     // The timer interrupt (PPI 30) has a separate enable bit on each core
     gic_init_core();
