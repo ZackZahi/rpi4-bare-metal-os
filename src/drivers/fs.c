@@ -29,12 +29,6 @@ static int fs_strcmp(const char *a, const char *b) {
     return *(unsigned char *)a - *(unsigned char *)b;
 }
 
-static int fs_strlen(const char *s) {
-    int n = 0;
-    while (*s++) n++;
-    return n;
-}
-
 static void fs_strcpy(char *dst, const char *src) {
     while (*src) *dst++ = *src++;
     *dst = '\0';
@@ -43,6 +37,12 @@ static void fs_strcpy(char *dst, const char *src) {
 static void fs_strncpy(char *dst, const char *src, int n) {
     while (n > 0 && *src) { *dst++ = *src++; n--; }
     *dst = '\0';
+}
+
+static void copy_bytes(void *dst, const void *src, unsigned long size) {
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    while (size--) *d++ = *s++;
 }
 
 // ---- Allocate a new node ----
@@ -306,56 +306,66 @@ static fs_node_t *touch_locked(const char *path) {
     return file;
 }
 
-static fs_node_t *write_locked(const char *path, const char *content) {
-    // Create file if it doesn't exist
+static fs_node_t *write_locked(const char *path, const void *data, unsigned long size) {
     fs_node_t *file = resolve_locked(path);
-    if (!file) {
-        file = touch_locked(path);
-        if (!file) return 0;
-    }
-
-    if (file->type != FS_FILE) {
+    if (file && file->type != FS_FILE) {
         uart_puts("write: not a file\n");
         return 0;
     }
-
-    // Free old content
-    if (file->data) {
-        kfree(file->data);
-        file->data = 0;
-        file->size = 0;
+    if (size > FS_MAX_FILE) {
+        uart_puts("write: file too big\n");
+        return 0;
     }
 
-    unsigned long len = fs_strlen(content);
-    if (len > FS_MAX_DATA) len = FS_MAX_DATA;
-
-    if (len > 0) {
-        file->data = (char *)kmalloc(len + 1);
-        if (!file->data) {
+    // Get the new memory first, so that the old content is still there if this
+    // fails
+    char *copy = 0;
+    if (size > 0) {
+        copy = kmalloc(size);
+        if (!copy) {
             uart_puts("write: allocation failed\n");
             return 0;
         }
-        for (unsigned long i = 0; i < len; i++)
-            file->data[i] = content[i];
-        file->data[len] = '\0';
-        file->size = len;
+        copy_bytes(copy, data, size);
     }
 
+    // Create file if it doesn't exist
+    if (!file) {
+        file = touch_locked(path);
+        if (!file) {
+            kfree(copy);
+            return 0;
+        }
+    }
+
+    kfree(file->data);
+    file->data = copy;
+    file->size = size;
     return file;
 }
 
-static long read_locked(const char *path, char *buf, unsigned long bufsize) {
+static long read_locked(const char *path, unsigned long offset, void *buf, unsigned long size) {
     fs_node_t *file = resolve_locked(path);
     if (!file) return FS_ERR_NOT_FOUND;
     if (file->type != FS_FILE) return FS_ERR_IS_DIR;
 
-    unsigned long n = 0;
-    while (n < file->size && n + 1 < bufsize) {
-        buf[n] = file->data[n];
-        n++;
-    }
-    buf[n] = '\0';
-    return n;
+    if (offset >= file->size) return 0;
+    if (size > file->size - offset) size = file->size - offset;
+    copy_bytes(buf, file->data + offset, size);
+    return size;
+}
+
+static long load_locked(const char *path, void **data) {
+    *data = 0;
+    fs_node_t *file = resolve_locked(path);
+    if (!file) return FS_ERR_NOT_FOUND;
+    if (file->type != FS_FILE) return FS_ERR_IS_DIR;
+
+    if (file->size == 0) return 0;
+    *data = kmalloc(file->size);
+    if (!*data) return FS_ERR_NO_MEMORY;
+    copy_bytes(*data, file->data, file->size);
+    return file->size;
 }
 
 static int chdir_locked(const char *path) {
@@ -505,16 +515,23 @@ fs_node_t *fs_touch(const char *path) {
     return result;
 }
 
-fs_node_t *fs_write(const char *path, const char *content) {
+fs_node_t *fs_write(const char *path, const void *data, unsigned long size) {
     mutex_lock(&fs_mutex);
-    fs_node_t *result = write_locked(path, content);
+    fs_node_t *result = write_locked(path, data, size);
     mutex_unlock(&fs_mutex);
     return result;
 }
 
-long fs_read(const char *path, char *buf, unsigned long bufsize) {
+long fs_read(const char *path, unsigned long offset, void *buf, unsigned long size) {
     mutex_lock(&fs_mutex);
-    long result = read_locked(path, buf, bufsize);
+    long result = read_locked(path, offset, buf, size);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+long fs_load(const char *path, void **data) {
+    mutex_lock(&fs_mutex);
+    long result = load_locked(path, data);
     mutex_unlock(&fs_mutex);
     return result;
 }

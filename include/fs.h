@@ -14,7 +14,7 @@
 #define FS_NAME_MAX     32      // Max filename length
 #define FS_PATH_MAX     128     // Max path length
 #define FS_MAX_NODES    64      // Max total files + directories
-#define FS_MAX_DATA     4096    // Max file content size
+#define FS_MAX_FILE     (1024 * 1024)   // Max file content size
 
 typedef enum {
     FS_FILE,
@@ -51,13 +51,23 @@ int fs_rmdir(const char *path);                  // Remove empty directory
 
 // File operations
 fs_node_t *fs_touch(const char *path);           // Create empty file
-fs_node_t *fs_write(const char *path, const char *content);  // Write content
 
-// Copy a file's content into buf, plus a '\0'. Returns the number of bytes, or
-// an error. A buffer of FS_MAX_DATA + 1 bytes fits any file.
+// Replace a file's content, or create it. The data can be anything, not only
+// text. Returns 0 on failure, and then a file that existed is unchanged.
+fs_node_t *fs_write(const char *path, const void *data, unsigned long size);
+
 #define FS_ERR_NOT_FOUND (-1)
 #define FS_ERR_IS_DIR    (-2)
-long fs_read(const char *path, char *buf, unsigned long bufsize);
+#define FS_ERR_NO_MEMORY (-3)
+
+// Copy up to size bytes of a file into buf, starting at offset. Returns the
+// number of bytes, which is 0 at the end of the file, or an error.
+long fs_read(const char *path, unsigned long offset, void *buf, unsigned long size);
+
+// Copy a whole file into new memory, which the caller has to kfree(). Returns
+// the file's size, or an error. *data is 0 if there is nothing to free.
+long fs_load(const char *path, void **data);
+
 int fs_rm(const char *path);                     // Remove file
 
 // Listing

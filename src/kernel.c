@@ -11,7 +11,7 @@
 #include "smp.h"
 #include "sync.h"
 #include "syscall.h"
-#include "program.h"
+#include "tar.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -584,7 +584,7 @@ static void cmd_help(void) {
     uart_puts("  sleep MS      Sleep, then show how long it really took\n");
     uart_puts("  mutex [off]   3 tasks share a counter, with or without a mutex\n");
     uart_puts("  queue         One task sends messages to another\n");
-    uart_puts("  run [NAME]    Start a program in user mode, or list the programs\n");
+    uart_puts("  run [NAME]    Start a program from /bin or a path, or list them\n");
     uart_puts("  procs         2 processes use the same address without a clash\n");
     uart_puts("  fault         A process uses memory it doesn't have and is stopped\n");
     uart_puts("  kill ID       Terminate a task by ID\n");
@@ -777,30 +777,32 @@ static int is_running(const char *name) {
     return 0;
 }
 
-// Start a program in the background
+// Start a program in the background. Like on Unix, a name without a '/' is a
+// program in /bin, and anything else is the path of a file.
 static void cmd_run(const char *name) {
-    for (const program_t *p = programs; p->name; p++) {
-        if (!str_eq(p->name, name)) continue;
-        // One line, or the new process's own output could end up inside it
-        int id = process_create(p);
-        if (id >= 0) {
-            uart_lock();
-            uart_puts("Started '");
-            uart_puts(name);
-            uart_puts("' as task ");
-            uart_put_dec(id);
-            uart_puts("\n");
-            uart_unlock();
-        }
+    if (*name == '\0') {
+        uart_puts("Programs in /bin:\n");
+        fs_ls("/bin");
         return;
     }
-    if (*name) uart_puts("No such program. ");
-    uart_puts("Programs:");
-    for (const program_t *p = programs; p->name; p++) {
-        uart_puts(" ");
-        uart_puts(p->name);
-    }
+
+    char path[LINE_MAX + 5];
+    int has_slash = 0;
+    for (const char *p = name; *p; p++)
+        if (*p == '/') has_slash = 1;
+    str_cpy(path, "/bin/");
+    str_cpy(has_slash ? path : path + 5, name);
+
+    int id = process_create(path);
+    if (id < 0) return;
+    // One line, or the new process's own output could end up inside it
+    uart_lock();
+    uart_puts("Started ");
+    uart_puts(path);
+    uart_puts(" as task ");
+    uart_put_dec(id);
     uart_puts("\n");
+    uart_unlock();
 }
 
 static void cmd_sleep(const char *arg) {
@@ -836,22 +838,41 @@ static void cmd_queue(void) {
 }
 
 static void cmd_cat(const char *path) {
-    char data[FS_MAX_DATA + 1];
-    long size = fs_read(path, data, sizeof(data));
-    if (size == FS_ERR_IS_DIR) {
-        uart_puts("cat: is a directory\n");
-    } else if (size < 0) {
-        uart_puts("cat: not found: ");
-        uart_puts(path);
-        uart_puts("\n");
-    } else if (size == 0) {
-        uart_puts("(empty)\n");
-    } else {
-        uart_puts(data);
-        // Add newline if content doesn't end with one
-        if (data[size - 1] != '\n')
+    char data[512];
+    unsigned long offset = 0;
+    char last = '\n';
+    while (1) {
+        long size = fs_read(path, offset, data, sizeof(data));
+        if (size == FS_ERR_IS_DIR) {
+            uart_puts("cat: is a directory\n");
+            return;
+        }
+        if (size < 0) {
+            uart_puts("cat: not found: ");
+            uart_puts(path);
             uart_puts("\n");
+            return;
+        }
+        if (size == 0) break;
+
+        for (long i = 0; i < size; i++) {
+            // Text has no zero bytes, but a program has them near the start
+            if (data[i] == '\0') {
+                uart_puts("cat: not a text file\n");
+                return;
+            }
+        }
+        for (long i = 0; i < size; i++) {
+            if (data[i] == '\n') uart_putc('\r');
+            uart_putc(data[i]);
+        }
+        last = data[size - 1];
+        offset += size;
     }
+    if (offset == 0)
+        uart_puts("(empty)\n");
+    else if (last != '\n')      // Add newline if content doesn't end with one
+        uart_puts("\n");
 }
 
 static void cmd_history_show(void) {
@@ -877,6 +898,8 @@ static const char *skip_arg(const char *cmd, int cmdlen) {
     return p;
 }
 
+#define WRITE_MAX 4096      // Longest text that `write` accepts
+
 static void cmd_write_interactive(const char *path) {
     if (!path || path[0] == '\0') {
         uart_puts("Usage: write <filename>\n");
@@ -893,10 +916,10 @@ static void cmd_write_interactive(const char *path) {
     uart_puts("Enter text (Ctrl+D on empty line to finish):\n");
 
     // Read lines into a buffer
-    char content[FS_MAX_DATA];
+    char content[WRITE_MAX];
     int total = 0;
 
-    while (total < FS_MAX_DATA - 2) {
+    while (total < WRITE_MAX - 2) {
         uart_puts("> ");
         // Read one line
         char line[256];
@@ -932,17 +955,15 @@ static void cmd_write_interactive(const char *path) {
         }
 
         // Append line + newline to content
-        for (int i = 0; line[i] && total < FS_MAX_DATA - 2; i++)
+        for (int i = 0; line[i] && total < WRITE_MAX - 2; i++)
             content[total++] = line[i];
-        if (total < FS_MAX_DATA - 2)
+        if (total < WRITE_MAX - 2)
             content[total++] = '\n';
     }
 
 done_writing:
-    content[total] = '\0';
-
     if (total > 0) {
-        fs_write(path, content);
+        if (!fs_write(path, content, total)) return;
         uart_puts("Wrote ");
         uart_put_dec(total);
         uart_puts(" bytes to ");
@@ -1252,6 +1273,19 @@ void kernel_main(void) {
 
     uart_puts("Enabling IRQs...\n");
     asm volatile("msr daifclr, #2");
+
+    // The filesystem's mutex needs the scheduler, so this can't be earlier
+    uart_puts("Unpacking programs.tar...\n");
+    int files = tar_unpack((const void *)PROGRAMS_TAR_ADDR, PROGRAMS_TAR_MAX);
+    if (files > 0) {
+        uart_puts("  ");
+        uart_put_dec(files);
+        uart_puts(" files\n");
+    } else {
+        uart_puts("  Not found at ");
+        uart_put_hex(PROGRAMS_TAR_ADDR);
+        uart_puts(", so there are no programs to run\n");
+    }
 
     uart_puts("\nReady! Type 'help' for commands.\n");
     uart_puts("Use Tab to complete, Up/Down for history.\n\n");

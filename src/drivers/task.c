@@ -39,6 +39,8 @@
 #include "gic.h"
 #include "vm.h"
 #include "memory.h"
+#include "fs.h"
+#include "elf.h"
 
 // Trapframe size: 36 unsigned longs (x0-x30, ELR, SPSR, SP_EL0, TPIDR_EL0, padding)
 #define TRAPFRAME_SIZE 36
@@ -234,38 +236,52 @@ void task_create(void (*entry_point)(void), const char *name) {
     create_task((unsigned long)entry_point, name, 0);
 }
 
-// Put a program in a new address space. Returns 0, or -1 if memory ran out.
-static int load_program(vm_space_t *space, const program_t *program) {
-    const program_header_t *header = program->image;
-    unsigned int code_pages = (header->code_end - PROCESS_BASE) / PAGE_SIZE;
-    unsigned int data_pages = (header->data_end - header->code_end + PAGE_SIZE - 1) / PAGE_SIZE;
+// Fill a new address space: the program, and memory for its stack.
+// Returns 0, or what went wrong.
+static const char *load_program(vm_space_t *space, const char *path, unsigned long *entry) {
+    // Our own copy, because another task could change the file while we read it
+    void *file;
+    long size = fs_load(path, &file);
+    if (size == FS_ERR_NOT_FOUND) return "no such file";
+    if (size == FS_ERR_IS_DIR)    return "is a directory";
+    if (size < 0)                 return "not enough memory";
 
-    if (vm_alloc(space, PROCESS_BASE, code_pages, VM_CODE) != 0 ||
-        vm_alloc(space, header->code_end, data_pages, VM_DATA) != 0 ||
-        vm_alloc(space, PROCESS_END - USER_STACK_PAGES * PAGE_SIZE,
-                 USER_STACK_PAGES, VM_DATA) != 0)
-        return -1;
-
-    vm_copy(space, (void *)PROCESS_BASE, 0, program->image,
-            program->image_end - (const unsigned char *)program->image);
-    vm_code_written(space, PROCESS_BASE, code_pages);
-    return 0;
+    const char *error = elf_load(space, file, size, entry);
+    kfree(file);
+    if (!error && vm_alloc(space, USER_STACK_BASE, USER_STACK_PAGES, VM_DATA) != 0)
+        error = "not enough memory";
+    return error;
 }
 
-int process_create(const program_t *program) {
-    const char *name = program->name;
+int process_create(const char *path) {
+    // The task is named after the file, without the directories
+    const char *file_name = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/') file_name = p + 1;
+    char name[sizeof(((task_t *)0)->name)];
+    unsigned int n = 0;
+    for (; file_name[n] && n < sizeof(name) - 1; n++)
+        name[n] = file_name[n];
+    name[n] = '\0';
+
+    const char *error = "too many processes";
     vm_space_t *space = vm_create();
     if (space) {
-        if (load_program(space, program) == 0) {
-            int id = create_task(program->image->entry, name, space);
+        unsigned long entry;
+        error = load_program(space, path, &entry);
+        if (!error) {
+            int id = create_task(entry, name, space);
             if (id >= 0) return id;
+            error = "too many tasks";
         }
         vm_destroy(space);
     }
     uart_lock();
-    uart_puts("[sched] ERROR: could not start process '");
-    uart_puts(name);
-    uart_puts("'\n");
+    uart_puts("Can't run ");
+    uart_puts(path);
+    uart_puts(": ");
+    uart_puts(error);
+    uart_puts("\n");
     uart_unlock();
     return -1;
 }

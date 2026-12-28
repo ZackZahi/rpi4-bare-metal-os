@@ -5,6 +5,10 @@
 arm_64bit=1
 kernel_address=0x80000
 
+# The user programs. Copy programs.tar to the card too. Same address as
+# PROGRAMS_TAR_ADDR in include/tar.h.
+initramfs programs.tar 0x08000000
+
 # Serial console: PL011 on GPIO 14 (TX) and 15 (RX), 115200 baud
 enable_uart=1
 init_uart_clock=48000000

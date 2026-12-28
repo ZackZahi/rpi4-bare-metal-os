@@ -10,6 +10,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
 * ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
+* ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **Interactive shell** — command history, tab completion, line editing
@@ -37,7 +38,6 @@ rpi4-bare-metal-os/
 │   ├── context.S           - Context switch (trapframe-based)
 │   ├── smp_entry.S         - Secondary core trampoline (EL2→EL1, MMU, stack)
 │   ├── kernel.c            - Kernel main, IRQ handler, shell + commands
-│   ├── programs.S          - Puts the user programs in the kernel image
 │   └── drivers/
 │       ├── uart.c          - UART driver (input/output)
 │       ├── timer.c         - ARM Generic Timer (SMP-safe)
@@ -47,8 +47,10 @@ rpi4-bare-metal-os/
 │       ├── memory.c        - Page allocator + kmalloc heap
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
+│       ├── elf.c           - Loads ELF programs into a process's memory
 │       ├── syscall.c       - System calls and faults from user mode
 │       ├── fs.c            - In-memory filesystem (ramfs)
+│       ├── tar.c           - Fills the filesystem from programs.tar at boot
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
 ├── user/                   - Programs that run in user mode
 │   ├── start.S             - First code of every program: calls main(), then exit
@@ -65,8 +67,9 @@ rpi4-bare-metal-os/
 │   ├── mmu.h
 │   ├── vm.h
 │   ├── syscall.h
-│   ├── program.h
+│   ├── elf.h
 │   ├── fs.h
+│   ├── tar.h
 │   └── smp.h
 ├── build/                  - Build artifacts
 ├── linker.ld
@@ -80,7 +83,7 @@ rpi4-bare-metal-os/
 make
 ```
 
-This produces `kernel8.img` which can be loaded by QEMU.
+This produces `kernel8.img`, the kernel, and `programs.tar`, the user programs. QEMU loads both.
 
 ## Running
 
@@ -105,6 +108,8 @@ Scheduler init...
 Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
+Unpacking programs.tar...
+  5 files
 
 Ready! Type 'help' for commands.
 
@@ -141,8 +146,9 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `mutex` | 3 tasks add to one shared total, protected by a mutex |
 | `mutex off` | The same without the mutex, so updates get lost |
 | `queue` | One task sends messages to another |
-| `run` | List the user programs |
-| `run NAME` | Start a program in user mode: `hello`, `private`, `fault`, `snoop` or `spin` |
+| `run` | List the programs in `/bin` |
+| `run NAME` | Start a program from `/bin`: `hello`, `private`, `fault`, `snoop` or `spin` |
+| `run PATH` | Start the program in any file, such as `./hello` or `/docs/hello` |
 | `procs` | 2 processes use the same address without a clash |
 | `fault` | A process uses memory it doesn't have and is stopped |
 | `kill ID` | Terminate a task by ID |
@@ -255,7 +261,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 ### Processes and User Mode
 
-A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code (read-only), variables, and a 16KB stack at the very end.
+A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
 
 * **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid` and `yield`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`), so a program can't make the kernel read something for it
@@ -265,12 +271,22 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults
 * **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
 
+### Loading a Program
+
+The filesystem is in RAM and starts empty. `make` puts the programs in `programs.tar`, which QEMU (or the Pi's firmware) loads at `0x08000000`, next to the kernel. At boot, `tar.c` copies its files into the filesystem.
+
+`run NAME` then reads `/bin/NAME`, an ELF file as the linker wrote it. `elf.c` checks it, gives the process memory for each segment in the file with the right permissions, and copies the segments there:
+
+* **Code** — can be read and run
+* **Constants** — can only be read
+* **Variables** — can be read and written. Those that start at zero aren't in the file, only their size
+
+The file isn't trusted: a broken one, or one for another processor, gives an error. Programs have to be linked at a fixed address in private memory (`user/user.ld` does that), without shared libraries.
+
 ### Adding a Program
 
 1. Write `user/NAME.c` with a `main()`. It can use what is in `user/user.h`
-2. Add `NAME` to `USER_PROGRAMS` in the `Makefile`
-3. Add `PROGRAM NAME` to `src/programs.S`
-4. `make run`, then `run NAME`
+2. `make run`, then `run NAME`
 
 ### Memory Layout
 
@@ -279,6 +295,7 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 | `0x00000000 - 0x0007FFFF` | 512KB | Firmware / spin table |
 | `0x00080000 - 0x0009FFFF` | ~128KB | Kernel code + data + BSS |
 | `0x000A0000+` | ~64MB | Page allocator + heap |
+| `0x08000000` | up to 16MB | `programs.tar`, read once at boot |
 | `0x8000000000+` | — | Private memory, different in each process |
 | `0xC0000000 - 0xFFFFFFFF` | 1GB | Device memory (MMIO) |
 | `0xFE000000` | — | BCM2711 peripherals (UART, GPIO) |
@@ -302,7 +319,7 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 8 tasks
 * **Memory**: 64MB managed, 4KB pages, 256KB kmalloc heap
-* **Filesystem**: In-memory ramfs, 64 nodes, 4KB max file size
+* **Filesystem**: In-memory ramfs, 64 nodes, 1MB max file size
 
 ## Debugging
 

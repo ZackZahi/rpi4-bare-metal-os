@@ -22,22 +22,28 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/mmu.o \
        $(BUILD_DIR)/vm.o \
        $(BUILD_DIR)/syscall.o \
-       $(BUILD_DIR)/programs.o \
+       $(BUILD_DIR)/elf.o \
+       $(BUILD_DIR)/tar.o \
        $(BUILD_DIR)/fs.o \
        $(BUILD_DIR)/smp.o \
        $(BUILD_DIR)/smp_entry.o
 
-# Programs that run in user mode. Each is linked on its own and then put in the
-# kernel image by src/programs.S.
+# Programs that run in user mode: every .c file in user/, except the library.
+# Each is linked on its own. They go in programs.tar, not in the kernel: it is
+# loaded next to the kernel, which unpacks it into its filesystem (tar.h).
 USER_DIR = user
 USER_BUILD = $(BUILD_DIR)/user
-USER_PROGRAMS = hello private fault snoop spin
-USER_BINS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.bin)
+USER_PROGRAMS = $(filter-out lib,$(patsubst $(USER_DIR)/%.c,%,$(wildcard $(USER_DIR)/*.c)))
+USER_ELFS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.elf)
+
+PROGRAMS_TAR = programs.tar
+PROGRAMS_TAR_ADDR = 0x08000000
+ROOTFS = $(BUILD_DIR)/rootfs
 
 TARGET = kernel8.img
 ELF = kernel8.elf
 
-all: $(BUILD_DIR) $(TARGET)
+all: $(BUILD_DIR) $(TARGET) $(PROGRAMS_TAR)
 
 $(BUILD_DIR) $(USER_BUILD):
 	mkdir -p $@
@@ -60,13 +66,18 @@ $(USER_BUILD)/%.o: $(USER_DIR)/%.S | $(USER_BUILD)
 $(USER_BUILD)/%.elf: $(USER_BUILD)/%.o $(USER_BUILD)/start.o $(USER_BUILD)/lib.o $(USER_DIR)/user.ld
 	$(ARMGNU)-ld -z max-page-size=4096 -T $(USER_DIR)/user.ld -o $@ $(filter %.o,$^)
 
-$(USER_BUILD)/%.bin: $(USER_BUILD)/%.elf
-	$(ARMGNU)-objcopy $< -O binary $@
+# The .elf files in build/user have the symbols for debugging. The copies in the
+# archive don't. COPYFILE_DISABLE keeps macOS from adding files of its own.
+$(PROGRAMS_TAR): $(USER_ELFS)
+	rm -rf $(ROOTFS)
+	mkdir -p $(ROOTFS)/bin
+	for p in $(USER_PROGRAMS); do \
+		$(ARMGNU)-strip -o $(ROOTFS)/bin/$$p $(USER_BUILD)/$$p.elf || exit 1; \
+	done
+	COPYFILE_DISABLE=1 tar --format=ustar -cf $@ -C $(ROOTFS) bin
 
-# Keep the .elf files, which have the symbols for debugging
+# Keep the .o files of the programs too
 .SECONDARY:
-
-$(BUILD_DIR)/programs.o: $(USER_BINS)
 
 $(ELF): $(OBJS) linker.ld
 	$(ARMGNU)-ld -T linker.ld -o $(ELF) $(OBJS)
@@ -74,22 +85,26 @@ $(ELF): $(OBJS) linker.ld
 $(TARGET): $(ELF)
 	$(ARMGNU)-objcopy $(ELF) -O binary $(TARGET)
 
-run: $(TARGET)
+LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
+
+run: $(TARGET) $(PROGRAMS_TAR)
 	qemu-system-aarch64 \
 		-M raspi4b \
 		-smp 4 \
 		-kernel $(TARGET) \
+		$(LOAD_PROGRAMS) \
 		-serial stdio
 
-debug: $(TARGET)
+debug: $(TARGET) $(PROGRAMS_TAR)
 	qemu-system-aarch64 \
 		-M raspi4b \
 		-smp 4 \
 		-kernel $(TARGET) \
+		$(LOAD_PROGRAMS) \
 		-serial stdio \
 		-S -s
 
 clean:
-	rm -rf $(BUILD_DIR) *.elf *.img
+	rm -rf $(BUILD_DIR) *.elf *.img $(PROGRAMS_TAR)
 
 .PHONY: all clean run debug

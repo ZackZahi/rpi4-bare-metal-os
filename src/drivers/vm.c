@@ -28,6 +28,7 @@ static spinlock_t spaces_lock = SPINLOCK_INIT;  // Protects in_use
                          PT_NG | PT_PXN)
 #define PAGE_DATA       (PAGE_PRIVATE | PT_AP_RW_ALL | PT_UXN)
 #define PAGE_CODE       (PAGE_PRIVATE | PT_AP_RO_ALL)
+#define PAGE_CONST      (PAGE_PRIVATE | PT_AP_RO_ALL | PT_UXN)
 
 static void *alloc_zeroed_page(void) {
     unsigned long *page = page_alloc();
@@ -120,6 +121,8 @@ int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_
         addr >= PROCESS_END || pages > (PROCESS_END - addr) / PAGE_SIZE)
         return -1;
 
+    unsigned long flags = kind == VM_CODE  ? PAGE_CODE :
+                          kind == VM_CONST ? PAGE_CONST : PAGE_DATA;
     int result = 0;
     for (; pages > 0; pages--, addr += PAGE_SIZE) {
         unsigned long *entry = find_entry(space, addr, 1);
@@ -129,7 +132,7 @@ int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_
             break;
         }
         asm volatile("dsb ishst" ::: "memory");
-        *entry = (unsigned long)page | (kind == VM_CODE ? PAGE_CODE : PAGE_DATA);
+        *entry = (unsigned long)page | flags;
         space->pages++;
     }
     asm volatile("dsb ishst\n"

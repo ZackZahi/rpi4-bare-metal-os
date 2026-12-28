@@ -21,6 +21,7 @@
 // A process's stack is at the very end. The addresses below it are unused, so
 // a stack that grows too big causes a fault.
 #define USER_STACK_PAGES 4
+#define USER_STACK_BASE (PROCESS_END - USER_STACK_PAGES * 4096UL)
 
 typedef struct vm_space {
     unsigned long *l0;      // Top-level page table
@@ -39,7 +40,8 @@ void vm_destroy(vm_space_t *space);
 
 typedef enum {
     VM_DATA,    // The process can read and write it, but not run it
-    VM_CODE     // The process can read and run it, but not write it
+    VM_CODE,    // The process can read and run it, but not write it
+    VM_CONST    // The process can only read it
 } vm_kind_t;
 
 // Give a space zeroed private memory at a page-aligned address. Returns 0, or

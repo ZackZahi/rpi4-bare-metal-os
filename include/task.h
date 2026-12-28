@@ -3,8 +3,6 @@
 #ifndef TASK_H
 #define TASK_H
 
-#include "program.h"
-
 #define MAX_TASKS 8
 
 typedef enum {
@@ -45,10 +43,11 @@ void scheduler_init(void);                      // Core 0, before IRQs are on
 void scheduler_init_core(unsigned int core_id);  // Each secondary core
 void task_create(void (*entry_point)(void), const char *name);
 
-// Start a process: a task that runs a program in user mode, with its own copy
-// of it in private memory (see vm.h) that is freed when it ends. Returns the
-// task's ID, or -1 on failure.
-int process_create(const program_t *program);
+// Start a process: a task that runs a program in user mode. path: an ELF file in
+// the filesystem. It is copied to private memory (see vm.h), which is freed when
+// the process ends, so the file can change or go away in the meantime.
+// Returns the task's ID, or -1 on failure, after printing why.
+int process_create(const char *path);
 
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);

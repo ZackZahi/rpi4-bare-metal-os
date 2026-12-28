@@ -6,26 +6,28 @@
 
 ENTRY(_start)
 
+/* What the kernel's ELF loader sees (elf.h): pieces of the program that need
+ * different permissions. FLAGS: 4 = read, 2 = write, 1 = run. */
+PHDRS
+{
+    code      PT_LOAD FLAGS(5);
+    constants PT_LOAD FLAGS(4);
+    variables PT_LOAD FLAGS(6);
+}
+
 SECTIONS
 {
     . = 0x8000000000;
 
-    /* Read-only and executable. Starts with a program_header_t (program.h). */
-    .text :
-    {
-        QUAD(_start)
-        QUAD(__code_end)
-        QUAD(__data_end)
-        *(.text .text.*)
-        *(.rodata .rodata.*)
-    }
+    .text : { *(.text .text.*) } :code
 
-    /* Variables start on a new page, because they need other permissions */
+    /* Permissions are per page, so each segment starts on a new one */
     . = ALIGN(4096);
-    __code_end = .;
-    .data : { *(.data .data.*) }
-    .bss : { *(.bss .bss.*) *(COMMON) }
-    __data_end = .;
+    .rodata : { *(.rodata .rodata.*) } :constants
+
+    . = ALIGN(4096);
+    .data : { *(.data .data.*) } :variables
+    .bss : { *(.bss .bss.*) *(COMMON) } :variables
 
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
