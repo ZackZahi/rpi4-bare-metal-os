@@ -169,12 +169,16 @@ void uart_put_dec(unsigned long value) {
 //
 // If rx_queue fills up, the handler turns the interrupt off and leaves the
 // rest in the FIFO. Reading a byte makes room, so that turns it on again.
+//
+// Ctrl+C doesn't go in the queue while the shell is waiting for a program. The
+// handler kills the program itself, which also works if that never reads.
 
 #define RX_QUEUE_SIZE   256
 
 static spinlock_t rx_lock = SPINLOCK_INIT;
 static msgq_t rx_queue;
 static unsigned char rx_buffer[RX_QUEUE_SIZE];
+static volatile unsigned int rx_reads;      // Bytes that tasks have read
 
 void uart_rx_init(void) {
     msgq_init(&rx_queue, rx_buffer, 1, RX_QUEUE_SIZE);
@@ -201,6 +205,12 @@ void uart_handle_irq(void) {
             *UART0_IMSC = UART_RX_INTS;
         }
         unsigned char c = *UART0_DR & 0xFF;
+        if (c == 0x03 && foreground_running()) {
+            // What was typed before was for the program, not for the shell
+            msgq_clear(&rx_queue);
+            foreground_kill();
+            continue;
+        }
         msgq_send_from_irq(&rx_queue, &c);
     }
     spin_unlock(&rx_lock);
@@ -210,6 +220,7 @@ void uart_handle_irq(void) {
 unsigned char uart_getc(void) {
     unsigned char c;
     msgq_receive(&rx_queue, &c);
+    rx_reads++;
     *UART0_IMSC = UART_RX_INTS;
     return c;
 }
@@ -220,8 +231,20 @@ int uart_getc_nonblock(void) {
     unsigned char c;
     if (!msgq_try_receive(&rx_queue, &c))
         return -1;
+    rx_reads++;
     *UART0_IMSC = UART_RX_INTS;
     return c;
+}
+
+void uart_drop_stuck_input(void) {
+    static unsigned int last_reads;
+    unsigned long flags = spin_lock_irqsave(&rx_lock);
+    if (msgq_is_full(&rx_queue) && rx_reads == last_reads) {
+        msgq_clear(&rx_queue);
+        *UART0_IMSC = UART_RX_INTS;
+    }
+    last_reads = rx_reads;
+    spin_unlock_irqrestore(&rx_lock, flags);
 }
 
 // Read a line of input with echo

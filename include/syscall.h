@@ -15,6 +15,24 @@
 #define SYS_SLEEP   2   // sleep(ms)
 #define SYS_GETPID  3   // getpid(): returns this process's task ID
 #define SYS_YIELD   4   // yield(): let another task run
+#define SYS_OPEN    5   // open(path, flags): returns a number for the file, or -1
+#define SYS_CLOSE   6   // close(fd): returns 0, or -1
+#define SYS_READ    7   // read(fd, buf, size): returns bytes read, 0 at the end, or -1
+#define SYS_READKEY 8   // read_key(): waits for one key, without echo. Returns it, or -1.
+
+// The numbers (fd) that are open from the start. Files get higher ones.
+#define FD_KEYBOARD 0   // read() waits for a whole line. Only in the foreground.
+#define FD_OUTPUT   1
+#define FD_ERRORS   2   // Same place as FD_OUTPUT: the serial port
+#define FD_FILES    3   // The first file
+
+// Flags for open(). It needs at least one of the first two, and the last three
+// only work together with OPEN_WRITE.
+#define OPEN_READ       1
+#define OPEN_WRITE      2
+#define OPEN_CREATE     4   // Create the file if it doesn't exist
+#define OPEN_TRUNCATE   8   // Make it empty
+#define OPEN_APPEND     16  // Always write at the end
 
 #ifndef __ASSEMBLER__
 #ifndef USER_PROGRAM

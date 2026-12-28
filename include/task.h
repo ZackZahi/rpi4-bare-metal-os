@@ -14,9 +14,9 @@ typedef enum {
 
 struct task;
 struct vm_space;
+struct fs_files;
 
-// FIFO list of tasks. A task is in at most one: the ready queue, the sleep
-// list, or the waiters of a mutex or message queue.
+// List of tasks. A task is in at most one: the ready queue, the sleep list, or the waiters of a mutex or message queue.
 typedef struct {
     struct task *head;
 } task_queue_t;
@@ -36,6 +36,7 @@ typedef struct task {
     unsigned int mutexes_held;
     int kill_pending;           // Killed, but still holding a mutex
     struct vm_space *space;     // Private memory if it is a process, or 0
+    struct fs_files *files;     // Files it has open if it is a process, or 0
 } task_t;
 
 // Scheduler API
@@ -46,8 +47,21 @@ void task_create(void (*entry_point)(void), const char *name);
 // Start a process: a task that runs a program in user mode. path: an ELF file in
 // the filesystem. It is copied to private memory (see vm.h), which is freed when
 // the process ends, so the file can change or go away in the meantime.
+// argc, argv: the arguments for its main(), in kernel memory. The first one is
+//   the program's name.
+// foreground: the process gets the keyboard, and Ctrl+C stops it. There can only
+//   be one, and the caller must then call process_wait_foreground().
 // Returns the task's ID, or -1 on failure, after printing why.
-int process_create(const char *path);
+int process_create(const char *path, int argc, const char *const argv[], int foreground);
+
+// Sleep until the foreground process has ended, for whatever reason
+void process_wait_foreground(void);
+
+int task_is_foreground(void);           // Is the current task that process?
+
+// For the UART's interrupt handler, when Ctrl+C arrives
+int foreground_running(void);
+void foreground_kill(void);
 
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);

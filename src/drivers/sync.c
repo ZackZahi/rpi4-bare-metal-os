@@ -197,3 +197,9 @@ int msgq_is_full(msgq_t *q) {
     spin_unlock(&scheduler_lock);
     return full;
 }
+
+void msgq_clear(msgq_t *q) {
+    spin_lock(&scheduler_lock);
+    q->count = 0;
+    spin_unlock(&scheduler_lock);
+}

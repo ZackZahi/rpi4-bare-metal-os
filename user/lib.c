@@ -64,3 +64,27 @@ void printf(const char *format, ...) {
     __builtin_va_end(args);
     flush(&line);
 }
+
+unsigned long str_len(const char *s) {
+    unsigned long n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+int write_all(int fd, const char *data, unsigned long size) {
+    while (size > 0) {
+        long n = write(fd, data, size);
+        if (n <= 0) return -1;
+        data += n;
+        size -= n;
+    }
+    return 0;
+}
+
+int read_line(char *buf, int size) {
+    long n = read(FD_KEYBOARD, buf, size - 1);
+    if (n <= 0) return -1;
+    if (buf[n - 1] == '\n') n--;
+    buf[n] = '\0';
+    return n;
+}

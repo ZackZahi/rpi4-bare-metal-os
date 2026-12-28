@@ -6,18 +6,25 @@
 //
 // fs_mutex protects the whole tree. The public functions at the end of the
 // file lock it and call the static _locked ones, which do the work.
+//
+// When a process is killed, the scheduler closes its files, and it can't wait
+// for a mutex. So a second lock, node_lock, protects what closing touches:
+// whether a node is in use, and how many times it is open. Lock order:
+// fs_mutex, then node_lock.
 
 #include "fs.h"
 #include "uart.h"
 #include "memory.h"
 #include "sync.h"
+#include "smp.h"
+#include "syscall.h"
 
 static mutex_t fs_mutex = MUTEX_INIT;
+static spinlock_t node_lock = SPINLOCK_INIT;
 
 // ---- Node pool ----
 
-static fs_node_t node_pool[FS_MAX_NODES];
-static int nodes_used = 0;
+static fs_node_t node_pool[FS_MAX_NODES];       // A node without a name is free
 
 static fs_node_t *root = 0;
 static fs_node_t *cwd = 0;
@@ -48,33 +55,37 @@ static void copy_bytes(void *dst, const void *src, unsigned long size) {
 // ---- Allocate a new node ----
 
 static fs_node_t *alloc_node(const char *name, fs_node_type_t type) {
-    if (nodes_used >= FS_MAX_NODES) {
-        uart_puts("[fs] ERROR: node pool full\n");
-        return 0;
+    fs_node_t *node = 0;
+    unsigned long flags = spin_lock_irqsave(&node_lock);
+    for (int i = 0; i < FS_MAX_NODES && !node; i++)
+        if (node_pool[i].name[0] == '\0') node = &node_pool[i];
+    if (node) {
+        fs_strncpy(node->name, name, FS_NAME_MAX - 1);
+        node->type = type;
+        node->parent = 0;
+        node->children = 0;
+        node->next_sibling = 0;
+        node->data = 0;
+        node->size = 0;
+        node->capacity = 0;
+        node->opens = 0;
     }
+    spin_unlock_irqrestore(&node_lock, flags);
 
-    fs_node_t *node = &node_pool[nodes_used++];
-    fs_strncpy(node->name, name, FS_NAME_MAX - 1);
-    node->type = type;
-    node->parent = 0;
-    node->children = 0;
-    node->next_sibling = 0;
-    node->data = 0;
-    node->size = 0;
-
+    if (!node)
+        uart_puts("[fs] ERROR: node pool full\n");
     return node;
 }
 
-// Free a node (mark slot reusable — simple version just leaks)
-// For a bare-metal OS with 64 slots this is fine
-static void free_node(fs_node_t *node) {
-    if (node->data) {
-        kfree(node->data);
-        node->data = 0;
-    }
+// Free a node that is in no directory, unless someone has it open. Then
+// closing it does this. The caller holds node_lock.
+static void free_if_unused(fs_node_t *node) {
+    if (node->parent || node->opens) return;
+    kfree(node->data);
+    node->data = 0;
     node->size = 0;
+    node->capacity = 0;
     node->name[0] = '\0';
-    // Note: we don't reclaim pool slots — kept simple
 }
 
 // ---- Add child to directory ----
@@ -87,13 +98,17 @@ static void add_child(fs_node_t *dir, fs_node_t *child) {
 
 // ---- Remove child from directory ----
 
+// and free it if nobody has it open
 static void remove_child(fs_node_t *dir, fs_node_t *child) {
     fs_node_t **pp = &dir->children;
     while (*pp) {
         if (*pp == child) {
             *pp = child->next_sibling;
+            unsigned long flags = spin_lock_irqsave(&node_lock);
             child->next_sibling = 0;
             child->parent = 0;
+            free_if_unused(child);
+            spin_unlock_irqrestore(&node_lock, flags);
             return;
         }
         pp = &(*pp)->next_sibling;
@@ -190,7 +205,6 @@ void fs_init(void) {
         node_pool[i].data = 0;
         node_pool[i].size = 0;
     }
-    nodes_used = 0;
 
     root = alloc_node("/", FS_DIR);
     root->parent = root;  // Root's parent is itself
@@ -278,7 +292,6 @@ static int rmdir_locked(const char *path) {
         cwd = node->parent;
     }
     remove_child(node->parent, node);
-    free_node(node);
     return 0;
 }
 
@@ -341,6 +354,7 @@ static fs_node_t *write_locked(const char *path, const void *data, unsigned long
     kfree(file->data);
     file->data = copy;
     file->size = size;
+    file->capacity = size;
     return file;
 }
 
@@ -352,6 +366,94 @@ static long read_locked(const char *path, unsigned long offset, void *buf, unsig
     if (offset >= file->size) return 0;
     if (size > file->size - offset) size = file->size - offset;
     copy_bytes(buf, file->data + offset, size);
+    return size;
+}
+
+// The other functions cut a name that is too long, but a program should get an
+// error, not another file than it asked for
+static int names_fit(const char *path) {
+    int len = 0;
+    for (; *path; path++) {
+        len = *path == '/' ? 0 : len + 1;
+        if (len >= FS_NAME_MAX) return 0;
+    }
+    return 1;
+}
+
+static int open_locked(fs_file_t *file, const char *path, unsigned int flags) {
+    if (!path[0] || !names_fit(path)) return -1;
+    fs_node_t *node = resolve_locked(path);
+    if (!node && (flags & OPEN_CREATE)) {
+        char basename[FS_NAME_MAX];
+        fs_node_t *parent = resolve_parent(path, basename);
+        if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
+        node = alloc_node(basename, FS_FILE);
+        if (node) add_child(parent, node);
+    }
+    if (!node || node->type != FS_FILE) return -1;
+
+    if (flags & OPEN_TRUNCATE) {
+        kfree(node->data);
+        node->data = 0;
+        node->size = 0;
+        node->capacity = 0;
+    }
+
+    // Before fs_mutex is unlocked, because a killed process can end there: then
+    // its table must already say that it has this file open
+    unsigned long irq = spin_lock_irqsave(&node_lock);
+    node->opens++;
+    file->node = node;
+    file->offset = 0;
+    file->flags = flags;
+    spin_unlock_irqrestore(&node_lock, irq);
+    return 0;
+}
+
+static long read_open_locked(fs_file_t *file, void *buf, unsigned long size) {
+    fs_node_t *node = file->node;
+    if (file->offset >= node->size) return 0;
+    if (size > node->size - file->offset) size = node->size - file->offset;
+    copy_bytes(buf, node->data + file->offset, size);
+    return size;
+}
+
+// Make room for a file to grow. Twice what it had, so that a program that
+// writes many small pieces doesn't have the whole file copied for each one.
+static int reserve(fs_node_t *node, unsigned long needed) {
+    if (needed <= node->capacity) return 1;
+    unsigned long capacity = node->capacity * 2;
+    if (capacity < 64) capacity = 64;
+    if (capacity > FS_MAX_FILE) capacity = FS_MAX_FILE;
+    if (capacity < needed) capacity = needed;
+
+    char *data = kmalloc(capacity);
+    if (!data && capacity > needed) {
+        capacity = needed;
+        data = kmalloc(capacity);
+    }
+    if (!data) return 0;
+    copy_bytes(data, node->data, node->size);
+    kfree(node->data);
+    node->data = data;
+    node->capacity = capacity;
+    return 1;
+}
+
+static long write_open_locked(fs_file_t *file, const void *data, unsigned long size) {
+    fs_node_t *node = file->node;
+    unsigned long offset = (file->flags & OPEN_APPEND) ? node->size : file->offset;
+    if (size == 0) return 0;
+    if (offset >= FS_MAX_FILE) return -1;
+    if (size > FS_MAX_FILE - offset) size = FS_MAX_FILE - offset;
+    if (!reserve(node, offset + size)) return -1;
+
+    // If someone else made the file shorter, we are past its end. The gap must
+    // not show what was in this memory before.
+    while (node->size < offset) node->data[node->size++] = 0;
+    copy_bytes(node->data + offset, data, size);
+    file->offset = offset + size;
+    if (file->offset > node->size) node->size = file->offset;
     return size;
 }
 
@@ -401,7 +503,6 @@ static int rm_locked(const char *path) {
         return -1;
     }
     remove_child(node->parent, node);
-    free_node(node);
     return 0;
 }
 
@@ -539,6 +640,49 @@ long fs_load(const char *path, void **data) {
 int fs_rm(const char *path) {
     mutex_lock(&fs_mutex);
     int result = rm_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+fs_files_t *fs_files_create(void) {
+    fs_files_t *files = kmalloc(sizeof(*files));
+    if (files)
+        for (int i = 0; i < FS_MAX_OPEN; i++)
+            files->file[i].node = 0;
+    return files;
+}
+
+void fs_files_destroy(fs_files_t *files) {
+    for (int i = 0; i < FS_MAX_OPEN; i++)
+        if (files->file[i].node) fs_close(&files->file[i]);
+    kfree(files);
+}
+
+int fs_open(fs_file_t *file, const char *path, unsigned int flags) {
+    mutex_lock(&fs_mutex);
+    int result = open_locked(file, path, flags);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+void fs_close(fs_file_t *file) {
+    unsigned long flags = spin_lock_irqsave(&node_lock);
+    file->node->opens--;
+    free_if_unused(file->node);
+    file->node = 0;
+    spin_unlock_irqrestore(&node_lock, flags);
+}
+
+long fs_read_open(fs_file_t *file, void *buf, unsigned long size) {
+    mutex_lock(&fs_mutex);
+    long result = read_open_locked(file, buf, size);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+long fs_write_open(fs_file_t *file, const void *data, unsigned long size) {
+    mutex_lock(&fs_mutex);
+    long result = write_open_locked(file, data, size);
     mutex_unlock(&fs_mutex);
     return result;
 }

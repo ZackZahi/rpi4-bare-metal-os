@@ -198,27 +198,44 @@ void vm_copy(vm_space_t *dst_space, void *dst,
     }
 }
 
-int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size) {
+// Copy between kernel memory and an address that the current process gave us
+static int copy_user(unsigned long user, unsigned char *kernel, unsigned long size, int to_user) {
     vm_space_t *space = get_current_task()->space;
-    if (!space || user_src < PROCESS_BASE || user_src >= PROCESS_END ||
-        size > PROCESS_END - user_src)
+    if (!space || user < PROCESS_BASE || user >= PROCESS_END ||
+        size > PROCESS_END - user)
         return -1;
 
     // Looking up each page ourselves means a missing one is an error here, not
     // a fault in the kernel. The pages can't go away while we copy: only the
     // process itself could change them, and it is waiting for us.
-    unsigned char *d = dst;
     while (size > 0) {
-        const void *from = vm_kernel_address(space, (const void *)user_src);
-        if (!from) return -1;
-        unsigned long chunk = PAGE_SIZE - (user_src & (PAGE_SIZE - 1));
+        unsigned long *entry = find_entry(space, user, 0);
+        if (!entry || !(*entry & PT_VALID)) return -1;
+        // The kernel uses its own mapping of the page, which is always
+        // writable, so the hardware wouldn't stop us
+        if (to_user && (*entry & PT_AP_MASK) != PT_AP_RW_ALL) return -1;
+
+        unsigned long offset = user & (PAGE_SIZE - 1);
+        unsigned char *page = (unsigned char *)entry_target(*entry) + offset;
+        unsigned long chunk = PAGE_SIZE - offset;
         if (chunk > size) chunk = size;
-        vm_copy(0, d, 0, from, chunk);
-        d += chunk;
-        user_src += chunk;
+        if (to_user)
+            vm_copy(0, page, 0, kernel, chunk);
+        else
+            vm_copy(0, kernel, 0, page, chunk);
+        kernel += chunk;
+        user += chunk;
         size -= chunk;
     }
     return 0;
+}
+
+int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size) {
+    return copy_user(user_src, dst, size, 0);
+}
+
+int vm_copy_to_user(unsigned long user_dst, const void *src, unsigned long size) {
+    return copy_user(user_dst, (unsigned char *)src, size, 1);
 }
 
 void vm_touch(const void *addr, unsigned long size) {

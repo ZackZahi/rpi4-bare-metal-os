@@ -1,4 +1,4 @@
-// hello.c - Uses every system call
+// hello.c - Counts down, and shows that it runs in user mode
 
 #include "user.h"
 

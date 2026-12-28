@@ -14,6 +14,7 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/vectors.o \
        $(BUILD_DIR)/kernel.o \
        $(BUILD_DIR)/uart.o \
+       $(BUILD_DIR)/console.o \
        $(BUILD_DIR)/timer.o \
        $(BUILD_DIR)/gic.o \
        $(BUILD_DIR)/task.o \

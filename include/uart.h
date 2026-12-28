@@ -27,6 +27,11 @@ void uart_handle_irq(void);         // Called from irq_handler_c
 unsigned char uart_getc(void);      // Sleeps until a key arrives
 int uart_getc_nonblock(void);       // Non-blocking read (-1 if no data)
 
+// The shell calls this twice a second while a program runs. If the buffer is full
+// and nobody has read a key since the last call, throw its content away.
+// Otherwise a Ctrl+C typed after all that would never be seen.
+void uart_drop_stuck_input(void);
+
 // Line input with echo
 void uart_gets(char* buffer, int max_len);
 

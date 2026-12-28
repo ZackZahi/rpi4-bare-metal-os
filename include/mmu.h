@@ -29,6 +29,7 @@
 #define PT_AP_RW_ALL    (1UL << 6)    // EL1+EL0 read/write
 #define PT_AP_RO_EL1    (2UL << 6)    // EL1 read-only
 #define PT_AP_RO_ALL    (3UL << 6)    // EL1+EL0 read-only
+#define PT_AP_MASK      (3UL << 6)
 
 // Not global: only valid in the address space (ASID) it was used in
 #define PT_NG           (1UL << 11)

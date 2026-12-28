@@ -10,6 +10,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
 * ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
+* ✅ **Arguments, keyboard and files for programs** — `run` passes arguments, waits for the program, and Ctrl+C stops it
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -40,6 +41,7 @@ rpi4-bare-metal-os/
 │   ├── kernel.c            - Kernel main, IRQ handler, shell + commands
 │   └── drivers/
 │       ├── uart.c          - UART driver (input/output)
+│       ├── console.c       - Line input for programs
 │       ├── timer.c         - ARM Generic Timer (SMP-safe)
 │       ├── gic.c           - GIC-400 + per-core ARM Local Peripherals
 │       ├── task.c          - Task scheduler (preemptive round-robin, sleep)
@@ -54,11 +56,13 @@ rpi4-bare-metal-os/
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
 ├── user/                   - Programs that run in user mode
 │   ├── start.S             - First code of every program: calls main(), then exit
-│   ├── user.h, lib.c       - System calls and printf
+│   ├── user.h, lib.c       - System calls, printf and other helpers
 │   ├── user.ld             - Linker script for programs
+│   ├── echo.c, cat.c, copy.c, note.c, keys.c
 │   └── hello.c, private.c, fault.c, snoop.c, spin.c
 ├── include/
 │   ├── uart.h
+│   ├── console.h
 │   ├── timer.h
 │   ├── gic.h
 │   ├── task.h
@@ -109,7 +113,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  5 files
+  10 files
 
 Ready! Type 'help' for commands.
 
@@ -147,13 +151,28 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `mutex off` | The same without the mutex, so updates get lost |
 | `queue` | One task sends messages to another |
 | `run` | List the programs in `/bin` |
-| `run NAME` | Start a program from `/bin`: `hello`, `private`, `fault`, `snoop` or `spin` |
-| `run PATH` | Start the program in any file, such as `./hello` or `/docs/hello` |
+| `run NAME [ARGS]` | Run a program from `/bin` and wait until it ends |
+| `run PATH [ARGS]` | Run the program in any file, such as `./hello` or `/docs/hello` |
+| `run NAME [ARGS] &` | The same, without waiting. It can't read the keyboard then |
 | `procs` | 2 processes use the same address without a clash |
 | `fault` | A process uses memory it doesn't have and is stopped |
 | `kill ID` | Terminate a task by ID |
 | `top` | Live task monitor (any key to exit) |
 | `memtest` | Launch memory stress test |
+
+### Programs
+
+| Program | Description |
+|---------|-------------|
+| `run echo WORDS` | Print its arguments. Double quotes keep words together: `"two  words"` |
+| `run cat FILES` | Print files, or without arguments, what you type (Ctrl+D ends it) |
+| `run copy FROM TO` | Copy a file |
+| `run note FILE` | Add lines that you type to the end of a file |
+| `run keys` | Show the code of each key you press |
+| `run hello` | Count down in user mode |
+| `run private` | Show that two processes can use the same address |
+| `run fault`, `run snoop` | Break the rules, and get stopped |
+| `run spin` | Loop forever, until Ctrl+C or `kill` |
 
 ### Filesystem
 
@@ -181,7 +200,7 @@ The prompt shows the current directory (`rpi4:/path>`).
 
 * **Up/Down arrows** — browse command history (16 entries)
 * **Tab** — auto-complete commands
-* **Ctrl+C** — cancel input
+* **Ctrl+C** — cancel input, or stop the program that is running
 * **Ctrl+U** — clear line
 * **Ctrl+A** — jump to start of line
 * **Ctrl+L** — clear screen
@@ -256,6 +275,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
+* **Ctrl+C** — while the shell waits for a program, the interrupt handler kills that program itself, so it works even if the program never reads a key
 * **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the shell. Until then the shell is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
 * **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
@@ -263,8 +283,11 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid` and `yield`
-* **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`), so a program can't make the kernel read something for it
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read` and `read_key`
+* **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
+* **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
+* **Foreground** — the process that the shell waits for has the keyboard. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys
+* **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 8 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open. Relative paths start at the shell's current directory
 * **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
 * **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
@@ -285,7 +308,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 
 ### Adding a Program
 
-1. Write `user/NAME.c` with a `main()`. It can use what is in `user/user.h`
+1. Write `user/NAME.c` with a `main()`, with or without `argc` and `argv`. It can use what is in `user/user.h`
 2. `make run`, then `run NAME`
 
 ### Memory Layout

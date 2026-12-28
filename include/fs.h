@@ -31,6 +31,8 @@ typedef struct fs_node {
     // For files: content
     char *data;
     unsigned long size;
+    unsigned long capacity;     // Bytes that data has room for
+    unsigned int opens;         // How many times programs have it open
 } fs_node_t;
 
 // Initialize filesystem with root directory
@@ -69,6 +71,41 @@ long fs_read(const char *path, unsigned long offset, void *buf, unsigned long si
 long fs_load(const char *path, void **data);
 
 int fs_rm(const char *path);                     // Remove file
+
+// ---- Open files, for the system calls ----
+// These print no messages. A file that is removed while it is open keeps its
+// content until the last one who has it open closes it, as on Unix.
+
+#define FS_MAX_OPEN     8       // Files that a process can have open at once
+
+typedef struct {
+    fs_node_t *node;            // 0 = this entry is free
+    unsigned long offset;       // Where the next read or write starts
+    unsigned int flags;         // OPEN_... from syscall.h
+} fs_file_t;
+
+// All files that one process has open
+typedef struct fs_files {
+    fs_file_t file[FS_MAX_OPEN];
+} fs_files_t;
+
+fs_files_t *fs_files_create(void);              // Returns 0 if out of memory
+
+// Close everything and free the table. Doesn't wait for the mutex, so the
+// scheduler can call it for a process that was killed.
+void fs_files_destroy(fs_files_t *files);
+
+// Open a file in a free entry. Returns 0, or -1 on error.
+int fs_open(fs_file_t *file, const char *path, unsigned int flags);
+void fs_close(fs_file_t *file);
+
+// Returns the number of bytes read, 0 at the end of the file. The caller moves
+// file->offset.
+long fs_read_open(fs_file_t *file, void *buf, unsigned long size);
+
+// Write and move file->offset. Returns the number of bytes written, which can
+// be less than size if the file gets too big, or -1.
+long fs_write_open(fs_file_t *file, const void *data, unsigned long size);
 
 // Listing
 void fs_ls(const char *path);                    // List directory contents

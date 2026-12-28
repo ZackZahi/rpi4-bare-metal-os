@@ -584,7 +584,8 @@ static void cmd_help(void) {
     uart_puts("  sleep MS      Sleep, then show how long it really took\n");
     uart_puts("  mutex [off]   3 tasks share a counter, with or without a mutex\n");
     uart_puts("  queue         One task sends messages to another\n");
-    uart_puts("  run [NAME]    Start a program from /bin or a path, or list them\n");
+    uart_puts("  run           List the programs in /bin\n");
+    uart_puts("  run NAME ...  Run a program, with arguments. Add & to not wait for it\n");
     uart_puts("  procs         2 processes use the same address without a clash\n");
     uart_puts("  fault         A process uses memory it doesn't have and is stopped\n");
     uart_puts("  kill ID       Terminate a task by ID\n");
@@ -610,7 +611,7 @@ static void cmd_help(void) {
     uart_puts("\nShell features:\n");
     uart_puts("  Up/Down       Browse command history\n");
     uart_puts("  Tab           Auto-complete commands\n");
-    uart_puts("  Ctrl+C        Cancel current input\n");
+    uart_puts("  Ctrl+C        Cancel current input, or stop the program that runs\n");
     uart_puts("  Ctrl+U        Clear current line\n");
     uart_puts("  Ctrl+L        Clear screen\n");
 }
@@ -777,10 +778,43 @@ static int is_running(const char *name) {
     return 0;
 }
 
-// Start a program in the background. Like on Unix, a name without a '/' is a
-// program in /bin, and anything else is the path of a file.
-static void cmd_run(const char *name) {
-    if (*name == '\0') {
+// Split a command into words, in place. Text in double quotes stays together,
+// without the quotes. words needs room for half as many words as the command has
+// characters, plus one.
+static int split_words(char *s, const char *words[]) {
+    int count = 0;
+    while (1) {
+        while (*s == ' ') s++;
+        if (*s == '\0') return count;
+
+        char *out = s;          // Quotes are left out, so this can fall behind s
+        words[count++] = out;
+        int quoted = 0;
+        while (*s && (quoted || *s != ' ')) {
+            if (*s == '"') quoted = !quoted;
+            else           *out++ = *s;
+            s++;
+        }
+        if (*s) s++;            // Before *out, which can be the same place
+        *out = '\0';
+    }
+}
+
+// Start a program and wait until it ends, or don't wait if the last word is "&".
+// Like on Unix, a name without a '/' is a program in /bin, and anything else is
+// the path of a file.
+static void cmd_run(const char *command) {
+    char line[LINE_MAX];
+    const char *argv[LINE_MAX / 2 + 1];
+    str_cpy(line, command);
+    int argc = split_words(line, argv);
+
+    int foreground = 1;
+    if (argc > 0 && str_eq(argv[argc - 1], "&")) {
+        foreground = 0;
+        argc--;
+    }
+    if (argc == 0) {
         uart_puts("Programs in /bin:\n");
         fs_ls("/bin");
         return;
@@ -788,13 +822,17 @@ static void cmd_run(const char *name) {
 
     char path[LINE_MAX + 5];
     int has_slash = 0;
-    for (const char *p = name; *p; p++)
+    for (const char *p = argv[0]; *p; p++)
         if (*p == '/') has_slash = 1;
     str_cpy(path, "/bin/");
-    str_cpy(has_slash ? path : path + 5, name);
+    str_cpy(has_slash ? path : path + 5, argv[0]);
 
-    int id = process_create(path);
+    int id = process_create(path, argc, argv, foreground);
     if (id < 0) return;
+    if (foreground) {
+        process_wait_foreground();
+        return;
+    }
     // One line, or the new process's own output could end up inside it
     uart_lock();
     uart_puts("Started ");
@@ -1069,7 +1107,7 @@ static void process_command(char *cmd) {
     if (str_eq(cmd, "procs")) {
         uart_puts("2 processes each write a number at the same address...\n");
         for (int i = 0; i < 2; i++)
-            cmd_run("private");
+            cmd_run("private &");
         return;
     }
     if (str_eq(cmd, "fault")) {

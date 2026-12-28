@@ -71,6 +71,9 @@ void vm_copy(vm_space_t *dst_space, void *dst,
 // may have been copied).
 int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size);
 
+// The other way. Also refuses memory that the process itself can't write to.
+int vm_copy_to_user(unsigned long user_dst, const void *src, unsigned long size);
+
 // Read from every page of a buffer, so that a bad address faults here and not
 // later, when the caller holds a spinlock
 void vm_touch(const void *addr, unsigned long size);
