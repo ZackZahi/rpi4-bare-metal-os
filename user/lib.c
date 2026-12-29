@@ -88,3 +88,35 @@ int read_line(char *buf, int size) {
     buf[n] = '\0';
     return n;
 }
+
+int spawn_named(char *const argv[], int flags) {
+    const char *name = argv[0];
+    for (const char *p = name; *p; p++)
+        if (*p == '/') return spawn(name, argv, flags);
+
+    char path[128] = "/bin/";
+    unsigned long length = str_len(name);
+    if (length > sizeof(path) - 6) return -1;
+    for (unsigned long i = 0; i <= length; i++)
+        path[5 + i] = name[i];
+    return spawn(path, argv, flags);
+}
+
+const char *end_text(const process_end_t *end, char *buf) {
+    const char *text = end->reason == END_EXIT   ? "exited with code " :
+                       end->reason == END_FAULT  ? "was stopped by a fault" :
+                       end->reason == END_CTRL_C ? "was stopped with Ctrl+C" : "was killed";
+    line_t line;
+    line.used = 0;
+    while (*text)
+        put(&line, *text++);
+    if (end->reason == END_EXIT) {
+        long code = end->code;
+        if (code < 0) put(&line, '-');
+        put_number(&line, code < 0 ? -code : code, 10);
+    }
+    for (unsigned int i = 0; i < line.used; i++)
+        buf[i] = line.text[i];
+    buf[line.used] = '\0';
+    return buf;
+}

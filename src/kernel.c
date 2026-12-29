@@ -827,8 +827,18 @@ static void cmd_run(const char *command) {
     str_cpy(path, "/bin/");
     str_cpy(has_slash ? path : path + 5, argv[0]);
 
-    int id = process_create(path, argc, argv, foreground);
-    if (id < 0) return;
+    const char *error;
+    int id = process_create(path, argc, argv, foreground ? SPAWN_KEYBOARD : 0, &error);
+    if (id < 0) {
+        uart_lock();
+        uart_puts("Can't run ");
+        uart_puts(path);
+        uart_puts(": ");
+        uart_puts(error);
+        uart_puts("\n");
+        uart_unlock();
+        return;
+    }
     if (foreground) {
         process_wait_foreground();
         return;

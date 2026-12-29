@@ -3,6 +3,7 @@
 #include "console.h"
 #include "uart.h"
 #include "vm.h"
+#include "task.h"
 
 #define LINE_SIZE 256
 
@@ -10,12 +11,8 @@ static struct {
     char text[LINE_SIZE];
     unsigned int used;      // Bytes in text
     unsigned int read;      // How many of those the process already has
+    unsigned int reader;    // Task ID of that process
 } line;
-
-void console_reset(void) {
-    line.used = 0;
-    line.read = 0;
-}
 
 static void erase_last(void) {
     line.used--;
@@ -24,7 +21,8 @@ static void erase_last(void) {
 
 // Let the user type and edit one line
 static void read_line(void) {
-    console_reset();
+    line.used = 0;
+    line.read = 0;
     while (1) {
         unsigned char c = uart_getc();
         if (c == '\r' || c == '\n') {
@@ -47,7 +45,13 @@ static void read_line(void) {
 
 long console_read(unsigned long user_buf, unsigned long size) {
     if (size == 0) return 0;
-    if (line.read == line.used) read_line();
+    // What another process left isn't for us. It may even be half a line, if that
+    // process was stopped while the user was typing.
+    unsigned int self = get_current_task()->id;
+    if (line.reader != self || line.read == line.used) {
+        line.reader = self;
+        read_line();
+    }
 
     unsigned long n = line.used - line.read;
     if (n > size) n = size;

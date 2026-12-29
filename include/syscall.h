@@ -19,6 +19,13 @@
 #define SYS_CLOSE   6   // close(fd): returns 0, or -1
 #define SYS_READ    7   // read(fd, buf, size): returns bytes read, 0 at the end, or -1
 #define SYS_READKEY 8   // read_key(): waits for one key, without echo. Returns it, or -1.
+#define SYS_SPAWN   9   // spawn(path, argv, flags): starts a program. Returns its task ID, or -1.
+#define SYS_WAIT    10  // wait(id, end, flags): waits until a program we started has ended.
+                        //   Returns its ID, or -1 if there is no such program. If we lent
+                        //   it the keyboard, we have that back then.
+#define SYS_LIST    11  // list_dir(path, entries, max): fills in up to max entries. Returns
+                        //   how many there are in the folder, or -1.
+#define SYS_REMOVE  12  // remove(path): deletes a file or an empty folder. Returns 0, or -1.
 
 // The numbers (fd) that are open from the start. Files get higher ones.
 #define FD_KEYBOARD 0   // read() waits for a whole line. Only in the foreground.
@@ -34,7 +41,37 @@
 #define OPEN_TRUNCATE   8   // Make it empty
 #define OPEN_APPEND     16  // Always write at the end
 
+// Flags for spawn()
+#define SPAWN_KEYBOARD  1   // If we have the keyboard, the program gets it until it ends
+#define SPAWN_SURVIVE   2   // Only with SPAWN_KEYBOARD, for shells: Ctrl+C stops the
+                            // program, but not us. Otherwise it stops both.
+
+// For wait()
+#define WAIT_ANY        0   // As the id: whichever program ends first
+#define WAIT_NOTHING    1   // As a flag: don't wait. Returns 0 if it is still running.
+
 #ifndef __ASSEMBLER__
+
+// How a program ended, from wait()
+typedef struct {
+    int reason;             // END_...
+    int code;               // What it gave to exit(), if the reason is END_EXIT
+} process_end_t;
+
+#define END_EXIT    0       // It called exit(), or main() returned
+#define END_FAULT   1       // It did something it may not
+#define END_KILLED  2       // With the shell's kill command
+#define END_CTRL_C  3
+
+#define DIR_NAME_MAX 32
+
+// What is in a folder, from list_dir()
+typedef struct {
+    char name[DIR_NAME_MAX];
+    unsigned long size;     // Bytes in the file
+    unsigned long is_dir;   // 1 for a folder, 0 for a file
+} dir_entry_t;
+
 #ifndef USER_PROGRAM
 
 // Decide what this core's user mode may do. Each core calls it once, before it

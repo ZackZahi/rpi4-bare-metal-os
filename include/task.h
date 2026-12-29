@@ -3,7 +3,10 @@
 #ifndef TASK_H
 #define TASK_H
 
+#include "syscall.h"
+
 #define MAX_TASKS 8
+#define MAX_CHILDREN 16     // Programs that a process has started and not waited for yet
 
 typedef enum {
     TASK_READY,
@@ -21,6 +24,14 @@ typedef struct {
     struct task *head;
 } task_queue_t;
 
+// What a process remembers about a program it started, until it calls wait()
+typedef struct {
+    unsigned int id;            // 0 = this entry is free
+    unsigned long ended;        // 0 = still running. A lower number ended earlier.
+    int has_keyboard;           // It, or a program it lent it to, has our keyboard
+    process_end_t end;
+} child_t;
+
 typedef struct task {
     unsigned long sp;
     unsigned long stack[1024];  // 8KB stack. For a process, only kernel code uses it.
@@ -37,6 +48,14 @@ typedef struct task {
     int kill_pending;           // Killed, but still holding a mutex
     struct vm_space *space;     // Private memory if it is a process, or 0
     struct fs_files *files;     // Files it has open if it is a process, or 0
+
+    // Only for processes. Others are named by ID, because a slot can be reused.
+    unsigned int parent;        // Process that started it, or 0 if the shell did
+    child_t children[MAX_CHILDREN];
+    task_queue_t child_queue;   // It is in here itself while it waits for a child
+    process_end_t end;          // How it ended
+    unsigned int lender;        // Who gets the keyboard back from it. 0 is the shell.
+    int survives_ctrl_c;        // While it has lent out the keyboard
 } task_t;
 
 // Scheduler API
@@ -49,15 +68,31 @@ void task_create(void (*entry_point)(void), const char *name);
 // the process ends, so the file can change or go away in the meantime.
 // argc, argv: the arguments for its main(), in kernel memory. The first one is
 //   the program's name.
-// foreground: the process gets the keyboard, and Ctrl+C stops it. There can only
-//   be one, and the caller must then call process_wait_foreground().
-// Returns the task's ID, or -1 on failure, after printing why.
-int process_create(const char *path, int argc, const char *const argv[], int foreground);
+// flags: SPAWN_... from syscall.h. If the shell uses SPAWN_KEYBOARD, it must then
+//   call process_wait_foreground().
+// Returns the task's ID, or -1 on failure, and then *error says why.
+//
+// A caller that can be killed must hold a mutex, or what is allocated here would
+// be lost: with a mutex locked, a task only dies once it unlocks it.
+int process_create(const char *path, int argc, const char *const argv[], int flags,
+                   const char **error);
 
-// Sleep until the foreground process has ended, for whatever reason
+#define PROCESS_ARGS_MAX 4096   // Bytes for the arguments, with 8 for each pointer
+
+// For the wait system call. id: a child of the current process, or WAIT_ANY.
+// Returns the child's ID, 0 if block is 0 and it hasn't ended, or -1 if there is
+// no such child. A child can only be waited for once.
+int process_wait(unsigned int id, process_end_t *end, int block);
+
+// End the current process. Doesn't return.
+void process_exit(int reason, int code);
+
+int process_has_parent(void);   // Will another process hear how this one ends?
+
+// For the shell: sleep until it has the keyboard back
 void process_wait_foreground(void);
 
-int task_is_foreground(void);           // Is the current task that process?
+int task_is_foreground(void);           // Does the current process have the keyboard?
 
 // For the UART's interrupt handler, when Ctrl+C arrives
 int foreground_running(void);

@@ -72,7 +72,7 @@ long fs_load(const char *path, void **data);
 
 int fs_rm(const char *path);                     // Remove file
 
-// ---- Open files, for the system calls ----
+// ---- For the system calls ----
 // These print no messages. A file that is removed while it is open keeps its
 // content until the last one who has it open closes it, as on Unix.
 
@@ -106,6 +106,14 @@ long fs_read_open(fs_file_t *file, void *buf, unsigned long size);
 // Write and move file->offset. Returns the number of bytes written, which can
 // be less than size if the file gets too big, or -1.
 long fs_write_open(fs_file_t *file, const void *data, unsigned long size);
+
+// Fill an array of dir_entry_t (syscall.h) in the current process's memory with
+// what is in a folder. Returns how many entries it has, which can be more than
+// max, or -1.
+long fs_list(const char *path, unsigned long user_entries, unsigned long max);
+
+// Delete a file or an empty folder. Returns 0, or -1.
+int fs_remove(const char *path);
 
 // Listing
 void fs_ls(const char *path);                    // List directory contents

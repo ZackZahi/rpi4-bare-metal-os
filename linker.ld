@@ -33,6 +33,7 @@ SECTIONS
         __bss_start = .;
         *(.bss)
         *(COMMON)
+        . = ALIGN(8);   /* boot.S clears 8 bytes at a time */
         __bss_end = .;
     }
     

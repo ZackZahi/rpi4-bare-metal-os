@@ -11,6 +11,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
 * ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
 * ✅ **Arguments, keyboard and files for programs** — `run` passes arguments, waits for the program, and Ctrl+C stops it
+* ✅ **Programs that start programs** — and wait for them, list folders and delete files
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -58,7 +59,8 @@ rpi4-bare-metal-os/
 │   ├── start.S             - First code of every program: calls main(), then exit
 │   ├── user.h, lib.c       - System calls, printf and other helpers
 │   ├── user.ld             - Linker script for programs
-│   ├── echo.c, cat.c, copy.c, note.c, keys.c
+│   ├── echo.c, cat.c, copy.c, note.c, keys.c, ls.c, rm.c
+│   ├── repeat.c, together.c - Start other programs
 │   └── hello.c, private.c, fault.c, snoop.c, spin.c
 ├── include/
 │   ├── uart.h
@@ -113,7 +115,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  10 files
+  14 files
 
 Ready! Type 'help' for commands.
 
@@ -168,6 +170,10 @@ The prompt shows the current directory (`rpi4:/path>`).
 | `run cat FILES` | Print files, or without arguments, what you type (Ctrl+D ends it) |
 | `run copy FROM TO` | Copy a file |
 | `run note FILE` | Add lines that you type to the end of a file |
+| `run ls [FOLDER]` | List what is in a folder |
+| `run rm PATHS` | Delete files and empty folders |
+| `run repeat N NAME [ARGS]` | Run a program N times, until it fails |
+| `run together NAMES` | Run programs at the same time, and tell how each one ended |
 | `run keys` | Show the code of each key you press |
 | `run hello` | Count down in user mode |
 | `run private` | Show that two processes can use the same address |
@@ -283,10 +289,13 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read` and `read_key`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir` and `remove`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
 * **Foreground** — the process that the shell waits for has the keyboard. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys
+* **Starting programs** — `spawn()` starts one and returns its ID, and `wait()` sleeps until it has ended and tells how: its exit code, a fault, `kill` or Ctrl+C. A process can have 16 programs that it hasn't waited for. They go on if it ends first
+* **Lending the keyboard** — with `SPAWN_KEYBOARD`, the new program gets the keyboard until it ends. Ctrl+C then stops both, unless the one that lent it used `SPAWN_SURVIVE`, which is meant for shells
+* **Folders** — `list_dir()` fills an array with what is in a folder, and `remove()` deletes a file or an empty folder
 * **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 8 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open. Relative paths start at the shell's current directory
 * **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
 * **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt

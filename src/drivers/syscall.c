@@ -15,6 +15,8 @@
 #include "vm.h"
 #include "fs.h"
 #include "console.h"
+#include "memory.h"
+#include "sync.h"
 
 void user_mode_init_core(void) {
     // These have no guaranteed value at power-on. Zero means that user mode may
@@ -45,9 +47,10 @@ static void put_process(void) {
 // ---- System calls ----
 
 static void sys_exit(int code) {
-    // The user sees that a foreground program has ended: the prompt is back
-    if (code == 0 && task_is_foreground())
-        task_exit();
+    // Nothing to say if the program that started this one will hear it, or if the
+    // user sees it: the prompt is back
+    if (process_has_parent() || (code == 0 && task_is_foreground()))
+        process_exit(END_EXIT, code);
 
     uart_lock();
     put_process();
@@ -56,7 +59,18 @@ static void sys_exit(int code) {
     uart_put_dec(code < 0 ? -(long)code : code);
     uart_puts("\n");
     uart_unlock();
-    task_exit();
+    process_exit(END_EXIT, code);
+}
+
+// Copy text, with the 0 at the end. Returns its size, or -1 if it doesn't fit in
+// max bytes or isn't all in the program's memory.
+static long copy_text(char *dst, unsigned long user_text, unsigned long max) {
+    // Byte by byte, because the memory after the text may not be the program's
+    for (unsigned long i = 0; i < max; i++) {
+        if (vm_copy_from_user(&dst[i], user_text + i, 1) != 0) return -1;
+        if (dst[i] == '\0') return i + 1;
+    }
+    return -1;
 }
 
 // The file that a program means by fd, or 0 if it has none with that number
@@ -72,13 +86,8 @@ static long sys_open(unsigned long user_path, unsigned long flags) {
     if (!(flags & (OPEN_READ | OPEN_WRITE))) return -1;
     if (!(flags & OPEN_WRITE) && (flags & ~OPEN_READ)) return -1;
 
-    // Byte by byte, because the memory after the text may not be the program's
     char path[FS_PATH_MAX];
-    for (int i = 0; ; i++) {
-        if (i == FS_PATH_MAX || vm_copy_from_user(&path[i], user_path + i, 1) != 0)
-            return -1;
-        if (path[i] == '\0') break;
-    }
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
 
     fs_files_t *files = get_current_task()->files;
     for (int i = 0; i < FS_MAX_OPEN; i++)
@@ -156,6 +165,77 @@ static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
     return done;
 }
 
+// Copy the arguments for a new program into buffer, which has PROCESS_ARGS_MAX
+// bytes: first the pointers, then the text. Returns argc, or -1.
+static int copy_args(char *buffer, unsigned long user_argv) {
+    unsigned long *pointers = (unsigned long *)buffer;
+    unsigned long max = PROCESS_ARGS_MAX / sizeof(*pointers);
+    unsigned long argc = 0;
+    while (1) {
+        if (argc == max || vm_copy_from_user(&pointers[argc], user_argv + argc * sizeof(*pointers),
+                                             sizeof(*pointers)) != 0)
+            return -1;
+        if (pointers[argc] == 0) break;
+        argc++;
+    }
+
+    unsigned long used = (argc + 1) * sizeof(*pointers);
+    for (unsigned long i = 0; i < argc; i++) {
+        long size = copy_text(buffer + used, pointers[i], PROCESS_ARGS_MAX - used);
+        if (size < 0) return -1;
+        pointers[i] = (unsigned long)(buffer + used);   // Was the program's address
+        used += size;
+    }
+    return argc;
+}
+
+// A process can be killed at any moment, and then nobody would free the memory
+// that a half-started program has. But one that has a mutex locked only dies when
+// it unlocks it. So this one is for that, not to keep others out.
+static mutex_t spawn_mutex = MUTEX_INIT;
+
+static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned long flags) {
+    if (flags & ~(SPAWN_KEYBOARD | SPAWN_SURVIVE)) return -1;
+    if ((flags & SPAWN_SURVIVE) && !(flags & SPAWN_KEYBOARD)) return -1;
+    char path[FS_PATH_MAX];
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+
+    long id = -1;
+    mutex_lock(&spawn_mutex);
+    char *args = kmalloc(PROCESS_ARGS_MAX);
+    int argc = args ? copy_args(args, user_argv) : -1;
+    if (argc > 0) {
+        const char *error;      // The program only hears that it failed
+        id = process_create(path, argc, (const char *const *)args, flags, &error);
+    }
+    kfree(args);
+    mutex_unlock(&spawn_mutex);
+    return id;
+}
+
+static long sys_wait(unsigned long id, unsigned long user_end, unsigned long flags) {
+    if (flags & ~WAIT_NOTHING) return -1;
+    // Try the address first: after waiting, the result can't be asked for again
+    process_end_t end = { 0, 0 };
+    if (vm_copy_to_user(user_end, &end, sizeof(end)) != 0) return -1;
+
+    int result = process_wait(id, &end, !(flags & WAIT_NOTHING));
+    if (result > 0) vm_copy_to_user(user_end, &end, sizeof(end));
+    return result;
+}
+
+static long sys_list(unsigned long user_path, unsigned long user_entries, unsigned long max) {
+    char path[FS_PATH_MAX];
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    return fs_list(path, user_entries, max);
+}
+
+static long sys_remove(unsigned long user_path) {
+    char path[FS_PATH_MAX];
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    return fs_remove(path);
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c) {
     switch (number) {
         case SYS_EXIT:   sys_exit(a); return 0;     // Never gets to the return
@@ -167,6 +247,10 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_CLOSE:  return sys_close(a);
         case SYS_READ:   return sys_read(a, b, c);
         case SYS_READKEY: return task_is_foreground() ? uart_getc() : -1;
+        case SYS_SPAWN:  return sys_spawn(a, b, c);
+        case SYS_WAIT:   return sys_wait(a, b, c);
+        case SYS_LIST:   return sys_list(a, b, c);
+        case SYS_REMOVE: return sys_remove(a);
         default:         return -1;
     }
 }
@@ -208,7 +292,7 @@ void user_exception_c(unsigned long *regs) {
     } else {
         // User mode holds no kernel locks, so stopping it here is always safe
         report_fault(esr, far, elr);
-        task_exit();
+        process_exit(END_FAULT, 0);
     }
 
     // vectors.S restores the registers with interrupts off

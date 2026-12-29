@@ -29,8 +29,12 @@
 //     never in the queue.
 //   - Switching task also switches to its page tables (vm.c). A process's
 //     memory is freed once no core uses those tables any more.
-//   - The shell can give the keyboard to one process, the foreground process,
-//     and sleeps until that ends.
+//   - One process at a time has the keyboard: the foreground process. The shell
+//     lends it to a program, which can lend it to a program that it starts, and
+//     so on. When one of them ends, the keyboard goes back to its lender. The
+//     shell sleeps until it has it back.
+//   - A process has a list of the programs it started (children), where bury()
+//     writes how they ended. So wait() works even if their slots are reused.
 //   - scheduler_lock protects everything here. task->cpu says which core is
 //     still on a task's stack: a slot is only reused once that is -1.
 
@@ -43,7 +47,6 @@
 #include "memory.h"
 #include "fs.h"
 #include "elf.h"
-#include "console.h"
 
 // Trapframe size: 36 unsigned longs (x0-x30, ELR, SPSR, SP_EL0, TPIDR_EL0, padding)
 #define TRAPFRAME_SIZE 36
@@ -58,13 +61,14 @@ static unsigned int next_task_id = 0;
 // goes to a different one
 static int core_kicked[NUM_CORES];
 
-// The process that has the keyboard
+// Who has the keyboard
 static struct {
-    int id;             // Its task ID, or -1 if there is none
-    int ended;
-    int interrupted;    // Ctrl+C was pressed
+    unsigned int owner; // Task ID. 0 is the shell.
+    int interrupted;    // Ctrl+C stopped everything up to the shell
     task_t *waiter;     // Task in process_wait_foreground(), or 0
-} foreground = { -1, 0, 0, 0 };
+} keyboard;
+
+static unsigned long children_ended;    // Counts them, to know which one was first
 
 // What a dead process leaves behind. Freed after releasing scheduler_lock.
 typedef struct {
@@ -225,11 +229,49 @@ void scheduler_init_core(unsigned int core_id) {
     set_current_task(&idle_tasks[core_id]);
 }
 
+// Find a live task. The caller holds scheduler_lock.
+static task_t *find_task(unsigned int task_id) {
+    // Start at 1: slot 0 is the shell
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (task_pool[i].id == task_id && task_pool[i].state != TASK_DEAD)
+            return &task_pool[i];
+    return 0;
+}
+
+// Also finds a dead one that is still on its core
+static task_t *find_unburied(unsigned int task_id) {
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (task_pool[i].id == task_id &&
+            (task_pool[i].state != TASK_DEAD || task_pool[i].cpu >= 0))
+            return &task_pool[i];
+    return 0;
+}
+
 // entry_point: for a task in kernel mode. A process has the other arguments
-// instead. Returns the task's ID, or -1 if there is no room.
+// instead. Returns the task's ID, or -1 and why in *error.
 static int create_task(const char *name, void (*entry_point)(void),
-                       const user_start_t *user, remains_t memory, int is_foreground) {
+                       const user_start_t *user, remains_t memory, int spawn_flags,
+                       const char **error) {
+    task_t *self = get_current_task();
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+
+    // Ctrl+C while a process was starting another one is meant for both
+    if (self->kill_pending) {
+        spin_unlock_irqrestore(&scheduler_lock, flags);
+        *error = "stopped";
+        return -1;
+    }
+
+    child_t *child = 0;
+    if (self->space) {
+        for (int i = 0; i < MAX_CHILDREN && !child; i++)
+            if (self->children[i].id == 0) child = &self->children[i];
+        if (!child) {
+            spin_unlock_irqrestore(&scheduler_lock, flags);
+            *error = "too many programs that weren't waited for";
+            return -1;
+        }
+    }
 
     // A task killed while running stays on its stack until its core stops it
     task_t *task = 0;
@@ -241,11 +283,11 @@ static int create_task(const char *name, void (*entry_point)(void),
     }
     if (!task) {
         spin_unlock_irqrestore(&scheduler_lock, flags);
-        uart_puts("[sched] ERROR: no free task slots\n");
+        *error = "too many tasks";
         return -1;
     }
 
-    int id = next_task_id++;
+    unsigned int id = next_task_id++;
     task->id = id;
     task->state = TASK_READY;
     task->mutexes_held = 0;
@@ -254,11 +296,26 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->files = memory.files;
     strcpy_local(task->name, name);
 
+    task->parent = child ? self->id : 0;
+    for (int i = 0; i < MAX_CHILDREN; i++)
+        task->children[i].id = 0;
+    task->child_queue.head = 0;
+    task->end = (process_end_t){ END_KILLED, 0 };
+    task->lender = 0;
+    task->survives_ctrl_c = 0;
+    if (child) {
+        child->id = id;
+        child->ended = 0;
+        child->has_keyboard = 0;
+    }
+
     // Before it can run, or its first read could come too early
-    if (is_foreground) {
-        foreground.id = id;
-        foreground.ended = 0;
-        foreground.interrupted = 0;
+    if ((spawn_flags & SPAWN_KEYBOARD) && keyboard.owner == self->id) {
+        task->lender = self->id;
+        self->survives_ctrl_c = (spawn_flags & SPAWN_SURVIVE) != 0;
+        keyboard.owner = id;
+        keyboard.interrupted = 0;
+        if (child) child->has_keyboard = 1;
     }
 
     init_task_trapframe(task, entry_point, user);
@@ -269,7 +326,14 @@ static int create_task(const char *name, void (*entry_point)(void),
 }
 
 void task_create(void (*entry_point)(void), const char *name) {
-    create_task(name, entry_point, 0, (remains_t){ 0, 0 }, 0);
+    const char *error;
+    if (create_task(name, entry_point, 0, (remains_t){ 0, 0 }, 0, &error) < 0) {
+        uart_lock();
+        uart_puts("[sched] ERROR: ");
+        uart_puts(error);
+        uart_puts("\n");
+        uart_unlock();
+    }
 }
 
 // Free what a process had. Not while holding scheduler_lock.
@@ -277,8 +341,6 @@ static void free_remains(remains_t *r) {
     if (r->space) vm_destroy(r->space);
     if (r->files) fs_files_destroy(r->files);
 }
-
-#define ARGS_MAX    PAGE_SIZE       // Bytes of the stack that arguments can use
 
 // Put the arguments at the start of a new process's stack: first the array of
 // pointers that argv points to, which ends with a 0, then the text.
@@ -289,10 +351,10 @@ static const char *push_args(vm_space_t *space, int argc, const char *const argv
         const char *p = argv[i];
         while (*p) p++;
         text_size += p - argv[i] + 1;
-        if (text_size > ARGS_MAX) return "arguments are too long";
+        if (text_size > PROCESS_ARGS_MAX) return "arguments are too long";
     }
     unsigned long array_size = (argc + 1) * sizeof(char *);
-    if (array_size > ARGS_MAX - text_size) return "too many arguments";
+    if (array_size > PROCESS_ARGS_MAX - text_size) return "too many arguments";
 
     unsigned long text = PROCESS_END - text_size;
     unsigned long array = (text - array_size) & ~15UL;  // The stack must be 16-byte aligned
@@ -331,7 +393,8 @@ static const char *load_program(vm_space_t *space, const char *path, int argc,
     return push_args(space, argc, argv, start);
 }
 
-int process_create(const char *path, int argc, const char *const argv[], int is_foreground) {
+int process_create(const char *path, int argc, const char *const argv[], int flags,
+                   const char **error) {
     // The task is named after the file, without the directories
     const char *file_name = path;
     for (const char *p = path; *p; p++)
@@ -342,52 +405,75 @@ int process_create(const char *path, int argc, const char *const argv[], int is_
         name[n] = file_name[n];
     name[n] = '\0';
 
-    const char *error;
     remains_t memory = { vm_create(), fs_files_create() };
     if (!memory.space) {
-        error = "too many processes";
+        *error = "too many processes";
     } else if (!memory.files) {
-        error = "not enough memory";
+        *error = "not enough memory";
     } else {
         user_start_t start;
-        error = load_program(memory.space, path, argc, argv, &start);
-        if (!error) {
-            if (is_foreground) console_reset();
-            int id = create_task(name, 0, &start, memory, is_foreground);
+        *error = load_program(memory.space, path, argc, argv, &start);
+        if (!*error) {
+            int id = create_task(name, 0, &start, memory, flags, error);
             if (id >= 0) return id;
-            error = "too many tasks";
         }
     }
     free_remains(&memory);
-
-    uart_lock();
-    uart_puts("Can't run ");
-    uart_puts(path);
-    uart_puts(": ");
-    uart_puts(error);
-    uart_puts("\n");
-    uart_unlock();
     return -1;
 }
 
 // ---- Switching ----
 
+// Tell the process that started this one how it ended
+static void tell_parent(task_t *task) {
+    task_t *parent = task->parent ? find_task(task->parent) : 0;
+    if (!parent) return;
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        child_t *child = &parent->children[i];
+        if (child->id != task->id) continue;
+        child->end = task->end;
+        child->ended = ++children_ended;
+    }
+    // If it waits for another child, it will go back to sleep
+    if (sched_dequeue(&parent->child_queue))
+        sched_wake(parent);
+}
+
+// The keyboard goes back to whoever lent it to this process
+static void return_keyboard(task_t *task) {
+    // If it had lent it out itself, its own lender takes its place
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (task_pool[i].lender == task->id)
+            task_pool[i].lender = task->lender;
+
+    if (keyboard.owner != task->id) return;
+    keyboard.owner = task->lender;
+
+    task_t *owner = keyboard.owner ? find_task(keyboard.owner) : 0;
+    if (owner) {
+        for (int i = 0; i < MAX_CHILDREN; i++)
+            owner->children[i].has_keyboard = 0;
+        if (sched_dequeue(&owner->child_queue))
+            sched_wake(owner);
+    }
+    // The shell isn't in the list if it has woken up just now by itself
+    if (keyboard.owner == 0 && keyboard.waiter && keyboard.waiter->queue == &sleep_list) {
+        queue_remove(keyboard.waiter);
+        sched_wake(keyboard.waiter);
+    }
+}
+
 // A task is dead and no core uses it any more. Take what has to be freed, and
-// wake the shell if it is waiting for this process.
+// let those who are waiting for it know.
 static void bury(task_t *task, remains_t *remains) {
     remains->space = task->space;
     remains->files = task->files;
     task->space = 0;
     task->files = 0;
 
-    if (foreground.id == (int)task->id) {
-        foreground.ended = 1;
-        // It isn't in the list if it has woken up just now by itself
-        if (foreground.waiter && foreground.waiter->queue == &sleep_list) {
-            queue_remove(foreground.waiter);
-            sched_wake(foreground.waiter);
-        }
-    }
+    if (!remains->space) return;    // Not a process
+    tell_parent(task);
+    return_keyboard(task);
 }
 
 // Leave prev, whose registers are saved at sp, and pick what this core runs
@@ -528,18 +614,12 @@ void sched_die(void) {
 
 // ---- Task calls ----
 
-// Find a live task. The caller holds scheduler_lock.
-static task_t *find_task(unsigned int task_id) {
-    // Start at 1: slot 0 is the shell
-    for (int i = 1; i < MAX_TASKS; i++)
-        if (task_pool[i].id == task_id && task_pool[i].state != TASK_DEAD)
-            return &task_pool[i];
-    return 0;
-}
+// reason: END_... for its parent. Returns 0, or 1 if the task has to unlock a
+// mutex first. The caller holds scheduler_lock, and must free *remains after
+// releasing it.
+static int kill_locked(task_t *task, int reason, remains_t *remains) {
+    task->end = (process_end_t){ reason, 0 };
 
-// Returns 0, or 1 if the task has to unlock a mutex first. The caller holds
-// scheduler_lock, and must free *remains after releasing it.
-static int kill_locked(task_t *task, remains_t *remains) {
     // Dying with a mutex locked would leave everyone else waiting for it, and
     // what it protects half changed. mutex_unlock() finishes the job.
     if (task->mutexes_held > 0) {
@@ -565,7 +645,7 @@ int task_kill(unsigned int task_id) {
 
     // Don't kill self (use task_exit for that)
     task_t *task = find_task(task_id);
-    int result = (task && task != get_current_task()) ? kill_locked(task, &remains) : -1;
+    int result = (task && task != get_current_task()) ? kill_locked(task, END_KILLED, &remains) : -1;
     spin_unlock_irqrestore(&scheduler_lock, flags);
     if (result != 0) return result;
     free_remains(&remains);
@@ -622,37 +702,84 @@ void task_exit(void) {
     sched_die();
 }
 
-// ---- Foreground process ----
+// ---- Processes that start others ----
+
+void process_exit(int reason, int code) {
+    // If we were killed just before this, that is what counts: then this
+    // doesn't return
+    sched_lock("process_exit");
+    get_current_task()->end = (process_end_t){ reason, code };
+    sched_die();
+}
+
+int process_has_parent(void) {
+    task_t *self = get_current_task();
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    int result = self->parent && find_task(self->parent);
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+    return result;
+}
+
+int process_wait(unsigned int id, process_end_t *end, int block) {
+    task_t *self = get_current_task();
+    while (1) {
+        unsigned long flags = sched_lock("process_wait");
+        int exists = 0;
+        child_t *first = 0;         // Of those that have ended
+        for (int i = 0; i < MAX_CHILDREN; i++) {
+            child_t *child = &self->children[i];
+            if (child->id == 0 || (id != WAIT_ANY && child->id != id)) continue;
+            exists = 1;
+            // A child can end before a program that it lent our keyboard to. If we
+            // went on then, we couldn't read any keys yet.
+            if (child->ended && !child->has_keyboard && (!first || child->ended < first->ended))
+                first = child;
+        }
+
+        int result = exists ? 0 : -1;
+        if (first) {
+            result = first->id;
+            *end = first->end;
+            first->id = 0;
+        }
+        if (first || !exists || !block) {
+            spin_unlock_irqrestore(&scheduler_lock, flags);
+            return result;
+        }
+        sched_block(&self->child_queue, "program");
+        irq_restore(flags);
+    }
+}
+
+// ---- Keyboard ----
 
 int task_is_foreground(void) {
-    // Nobody else changes the answer while the process itself is running
-    return foreground.id == (int)get_current_task()->id;
+    // It can come back to us at any moment, when a program that we lent it to
+    // ends. But nobody else can take it away.
+    return *(volatile unsigned int *)&keyboard.owner == get_current_task()->id;
 }
 
 // A core that had a fault in the kernel never lets go of its task. The caller
 // holds scheduler_lock.
 static int foreground_core_crashed(void) {
-    // Not find_task(): Ctrl+C may have marked it as dead already
-    for (int i = 1; i < MAX_TASKS; i++)
-        if ((int)task_pool[i].id == foreground.id && task_pool[i].cpu >= 0)
-            return !smp_get_core_info(task_pool[i].cpu)->online;
-    return 0;
+    task_t *task = find_unburied(keyboard.owner);
+    return task && task->cpu >= 0 && !smp_get_core_info(task->cpu)->online;
 }
 
 void process_wait_foreground(void) {
     while (1) {
         unsigned long flags = sched_lock("process_wait_foreground");
-        if (foreground.ended || foreground_core_crashed()) {
-            int interrupted = foreground.interrupted;
-            foreground.id = -1;
-            foreground.waiter = 0;
+        if (keyboard.owner == 0 || foreground_core_crashed()) {
+            int interrupted = keyboard.interrupted;
+            keyboard.owner = 0;
+            keyboard.waiter = 0;
             spin_unlock_irqrestore(&scheduler_lock, flags);
             if (interrupted) uart_puts("^C\n");
             return;
         }
-        // bury() ends this sleep early. The time limit is for the two things
-        // that don't wake us: a crash, and a full keyboard buffer.
-        foreground.waiter = get_current_task();
+        // return_keyboard() ends this sleep early. The time limit is for the two
+        // things that don't wake us: a crash, and a full keyboard buffer.
+        keyboard.waiter = get_current_task();
         sleep_until(timer_get_ticks() + timer_ms_to_ticks(500), "program");
         irq_restore(flags);
         uart_drop_stuck_input();
@@ -661,21 +788,35 @@ void process_wait_foreground(void) {
 
 int foreground_running(void) {
     spin_lock(&scheduler_lock);
-    int running = foreground.id >= 0 && !foreground.ended;
+    int running = keyboard.owner != 0;
     spin_unlock(&scheduler_lock);
     return running;
 }
 
-// The process may be what this interrupt interrupted. Then schedule_irq(), at
+// Stop the process that has the keyboard, and the ones that lent it, up to the
+// shell or a process that asked to survive this.
+//
+// One of them may be what this interrupt interrupted. Then schedule_irq(), at
 // the end of the interrupt, leaves it.
 void foreground_kill(void) {
-    remains_t remains = { 0, 0 };
+    remains_t remains[MAX_TASKS];
+    int count = 0;
+
     spin_lock(&scheduler_lock);
-    task_t *task = foreground.id >= 0 ? find_task(foreground.id) : 0;
-    if (task) {
-        foreground.interrupted = 1;
-        kill_locked(task, &remains);
+    unsigned int id = keyboard.owner;
+    while (id != 0) {
+        // It can be dead already, if it was just ending by itself
+        task_t *task = find_unburied(id);
+        if (!task || (count > 0 && task->survives_ctrl_c)) break;
+        id = task->lender;          // Before bury() changes it
+        remains[count] = (remains_t){ 0, 0 };
+        if (task->state != TASK_DEAD)
+            kill_locked(task, END_CTRL_C, &remains[count]);
+        count++;
     }
+    if (id == 0) keyboard.interrupted = 1;
     spin_unlock(&scheduler_lock);
-    free_remains(&remains);
+
+    for (int i = 0; i < count; i++)
+        free_remains(&remains[i]);
 }

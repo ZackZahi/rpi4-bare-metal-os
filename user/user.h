@@ -27,6 +27,17 @@ static inline int open(const char *path, int flags) {
     return syscall(SYS_OPEN, (long)path, flags, 0);
 }
 static inline int close(int fd)              { return syscall(SYS_CLOSE, fd, 0, 0); }
+// argv: the arguments, with the program's name first and a 0 at the end
+static inline int spawn(const char *path, char *const argv[], int flags) {
+    return syscall(SYS_SPAWN, (long)path, (long)argv, flags);
+}
+static inline int wait(int id, process_end_t *end, int flags) {
+    return syscall(SYS_WAIT, id, (long)end, flags);
+}
+static inline long list_dir(const char *path, dir_entry_t *entries, unsigned long max) {
+    return syscall(SYS_LIST, (long)path, (long)entries, max);
+}
+static inline int remove(const char *path)   { return syscall(SYS_REMOVE, (long)path, 0, 0); }
 static inline int read_key(void)             { return syscall(SYS_READKEY, 0, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
 static inline int getpid(void)               { return syscall(SYS_GETPID, 0, 0, 0); }
@@ -51,5 +62,14 @@ int write_all(int fd, const char *data, unsigned long size);
 // Read a line that the user types, without the '\n'. What doesn't fit is left for
 // the next call. Returns its length, or -1 if there is no more input.
 int read_line(char *buf, int size);
+
+// spawn() for a program that is named as in the shell's run command: argv[0]
+// without a '/' is a program in /bin, and anything else is the path of a file
+int spawn_named(char *const argv[], int flags);
+
+// Describe how a program ended, such as "exited with code 1". buf needs room for
+// END_TEXT_MAX characters. Returns buf.
+#define END_TEXT_MAX 32
+const char *end_text(const process_end_t *end, char *buf);
 
 #endif // USER_H

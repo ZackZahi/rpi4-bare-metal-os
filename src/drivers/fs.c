@@ -18,6 +18,9 @@
 #include "sync.h"
 #include "smp.h"
 #include "syscall.h"
+#include "vm.h"
+
+_Static_assert(DIR_NAME_MAX == FS_NAME_MAX, "programs need room for a whole name");
 
 static mutex_t fs_mutex = MUTEX_INIT;
 static spinlock_t node_lock = SPINLOCK_INIT;
@@ -269,6 +272,13 @@ static fs_node_t *mkdir_locked(const char *path) {
     return dir;
 }
 
+// Take an empty directory out of the tree
+static void remove_dir(fs_node_t *dir) {
+    // Move cwd to parent before removing
+    if (dir == cwd) cwd = dir->parent;
+    remove_child(dir->parent, dir);
+}
+
 static int rmdir_locked(const char *path) {
     fs_node_t *node = resolve_locked(path);
     if (!node) {
@@ -287,11 +297,7 @@ static int rmdir_locked(const char *path) {
         uart_puts("rmdir: directory not empty\n");
         return -1;
     }
-    if (node == cwd) {
-        // Move cwd to parent before removing
-        cwd = node->parent;
-    }
-    remove_child(node->parent, node);
+    remove_dir(node);
     return 0;
 }
 
@@ -457,8 +463,37 @@ static long write_open_locked(fs_file_t *file, const void *data, unsigned long s
     return size;
 }
 
+static long list_locked(const char *path, unsigned long user_entries, unsigned long max) {
+    if (!path[0] || !names_fit(path)) return -1;
+    fs_node_t *dir = resolve_locked(path);
+    if (!dir || dir->type != FS_DIR) return -1;
+
+    unsigned long count = 0;
+    for (fs_node_t *node = dir->children; node; node = node->next_sibling, count++) {
+        if (count >= max) continue;     // Only count the rest
+        // All zeroes first, so the program doesn't get to see old kernel memory
+        dir_entry_t entry = { { 0 }, node->size, node->type == FS_DIR };
+        fs_strcpy(entry.name, node->name);
+        if (vm_copy_to_user(user_entries + count * sizeof(entry), &entry, sizeof(entry)) != 0)
+            return -1;
+    }
+    return count;
+}
+
+static int remove_locked(const char *path) {
+    if (!path[0] || !names_fit(path)) return -1;
+    fs_node_t *node = resolve_locked(path);
+    if (!node || node == root || node->children) return -1;
+    if (node->type == FS_DIR)
+        remove_dir(node);
+    else
+        remove_child(node->parent, node);
+    return 0;
+}
+
 static long load_locked(const char *path, void **data) {
     *data = 0;
+    if (!names_fit(path)) return FS_ERR_NOT_FOUND;
     fs_node_t *file = resolve_locked(path);
     if (!file) return FS_ERR_NOT_FOUND;
     if (file->type != FS_FILE) return FS_ERR_IS_DIR;
@@ -683,6 +718,20 @@ long fs_read_open(fs_file_t *file, void *buf, unsigned long size) {
 long fs_write_open(fs_file_t *file, const void *data, unsigned long size) {
     mutex_lock(&fs_mutex);
     long result = write_open_locked(file, data, size);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+long fs_list(const char *path, unsigned long user_entries, unsigned long max) {
+    mutex_lock(&fs_mutex);
+    long result = list_locked(path, user_entries, max);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_remove(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = remove_locked(path);
     mutex_unlock(&fs_mutex);
     return result;
 }
