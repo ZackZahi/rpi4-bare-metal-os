@@ -32,7 +32,8 @@ typedef struct fs_node {
     char *data;
     unsigned long size;
     unsigned long capacity;     // Bytes that data has room for
-    unsigned int opens;         // How many times programs have it open
+    unsigned int opens;         // How many times programs have it open, or are in
+                                // it if it is a directory
 } fs_node_t;
 
 // Initialize filesystem with root directory
@@ -40,11 +41,12 @@ void fs_init(void);
 
 // Navigation
 fs_node_t *fs_get_root(void);
-fs_node_t *fs_get_cwd(void);
-int fs_chdir(const char *path);                 // Returns 0, or -1 on error
+fs_node_t *fs_get_cwd(void);                    // The shell's
+int fs_chdir(const char *path);                 // The shell's. Returns 0, or -1 on error
 
 // Path resolution: returns node at path, or 0 if not found
-// Supports absolute (/foo/bar) and relative (foo/bar) paths
+// Supports absolute (/foo/bar) and relative (foo/bar) paths. Relative ones start
+// at the current directory of the process that calls this, or else the shell's.
 fs_node_t *fs_resolve(const char *path);
 
 // Directory operations
@@ -74,7 +76,9 @@ int fs_rm(const char *path);                     // Remove file
 
 // ---- For the system calls ----
 // These print no messages. A file that is removed while it is open keeps its
-// content until the last one who has it open closes it, as on Unix.
+// content until the last one who has it open closes it, as on Unix. A directory
+// can also be removed while a process is in it. Then it is empty, nothing can be
+// created in it, and the process can only leave it with an absolute path.
 
 #define FS_MAX_OPEN     8       // Files that a process can have open at once
 
@@ -84,12 +88,15 @@ typedef struct {
     unsigned int flags;         // OPEN_... from syscall.h
 } fs_file_t;
 
-// All files that one process has open
+// What the filesystem keeps for one process
 typedef struct fs_files {
     fs_file_t file[FS_MAX_OPEN];
+    fs_node_t *cwd;             // Its current directory
 } fs_files_t;
 
-fs_files_t *fs_files_create(void);              // Returns 0 if out of memory
+// For a new process, which starts in the current directory of the caller. Returns
+// 0 if out of memory. A caller that can be killed must hold a mutex.
+fs_files_t *fs_files_create(void);
 
 // Close everything and free the table. Doesn't wait for the mutex, so the
 // scheduler can call it for a process that was killed.
@@ -114,6 +121,15 @@ long fs_list(const char *path, unsigned long user_entries, unsigned long max);
 
 // Delete a file or an empty folder. Returns 0, or -1.
 int fs_remove(const char *path);
+
+int fs_make_dir(const char *path);              // Returns 0, or -1
+
+// Change the current directory of the current process. Returns 0, or -1.
+int fs_change_dir(const char *path);
+
+// Get the path of the current process's directory. path needs room for FS_PATH_MAX
+// characters. Returns its length, or -1 if it is too long or the directory is gone.
+int fs_current_path(char *path);
 
 // Listing
 void fs_ls(const char *path);                    // List directory contents

@@ -38,6 +38,16 @@ static inline long list_dir(const char *path, dir_entry_t *entries, unsigned lon
     return syscall(SYS_LIST, (long)path, (long)entries, max);
 }
 static inline int remove(const char *path)   { return syscall(SYS_REMOVE, (long)path, 0, 0); }
+static inline int make_dir(const char *path)   { return syscall(SYS_MAKEDIR, (long)path, 0, 0); }
+static inline int change_dir(const char *path) { return syscall(SYS_CHDIR, (long)path, 0, 0); }
+static inline int get_dir(char *buf, unsigned long size) {
+    return syscall(SYS_GETDIR, (long)buf, size, 0);
+}
+static inline int list_tasks(task_info_t *tasks, unsigned long max) {
+    return syscall(SYS_TASKS, (long)tasks, max, 0);
+}
+static inline int kill(int id)               { return syscall(SYS_KILL, id, 0, 0); }
+static inline int catch_ctrl_c(int on)       { return syscall(SYS_CATCH, on, 0, 0); }
 static inline int read_key(void)             { return syscall(SYS_READKEY, 0, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
 static inline int getpid(void)               { return syscall(SYS_GETPID, 0, 0, 0); }
@@ -62,6 +72,11 @@ int write_all(int fd, const char *data, unsigned long size);
 // Read a line that the user types, without the '\n'. What doesn't fit is left for
 // the next call. Returns its length, or -1 if there is no more input.
 int read_line(char *buf, int size);
+
+// Read a whole number above 0. Returns 0 if the text is anything else, or too big.
+int parse_number(const char *s);
+
+int str_equal(const char *a, const char *b);
 
 // spawn() for a program that is named as in the shell's run command: argv[0]
 // without a '/' is a program in /bin, and anything else is the path of a file

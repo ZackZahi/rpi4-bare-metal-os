@@ -37,7 +37,7 @@ void mutex_unlock(mutex_t *m);
 // Messages are copied with IRQs off, so keep them small: to pass a lot of
 // data, send a pointer to it.
 
-typedef struct {
+typedef struct msgq {
     unsigned char *buffer;
     unsigned int msg_size;
     unsigned int capacity;

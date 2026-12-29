@@ -171,9 +171,11 @@ void uart_put_dec(unsigned long value) {
 // rest in the FIFO. Reading a byte makes room, so that turns it on again.
 //
 // Ctrl+C doesn't go in the queue while the shell is waiting for a program. The
-// handler kills the program itself, which also works if that never reads.
+// handler kills the program itself, which also works if that never reads. Only a
+// program that asked for it gets Ctrl+C as a key. Then Ctrl+\ still kills it.
 
 #define RX_QUEUE_SIZE   256
+#define CTRL_BACKSLASH  0x1C
 
 static spinlock_t rx_lock = SPINLOCK_INIT;
 static msgq_t rx_queue;
@@ -205,12 +207,9 @@ void uart_handle_irq(void) {
             *UART0_IMSC = UART_RX_INTS;
         }
         unsigned char c = *UART0_DR & 0xFF;
-        if (c == 0x03 && foreground_running()) {
-            // What was typed before was for the program, not for the shell
-            msgq_clear(&rx_queue);
-            foreground_kill();
+        if ((c == KEY_CTRL_C || c == CTRL_BACKSLASH) &&
+            foreground_kill(c == CTRL_BACKSLASH, &rx_queue))
             continue;
-        }
         msgq_send_from_irq(&rx_queue, &c);
     }
     spin_unlock(&rx_lock);

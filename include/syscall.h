@@ -26,6 +26,24 @@
 #define SYS_LIST    11  // list_dir(path, entries, max): fills in up to max entries. Returns
                         //   how many there are in the folder, or -1.
 #define SYS_REMOVE  12  // remove(path): deletes a file or an empty folder. Returns 0, or -1.
+#define SYS_MAKEDIR 13  // make_dir(path): creates a folder. Returns 0, or -1.
+#define SYS_CHDIR   14  // change_dir(path): changes this process's current folder, where
+                        //   relative paths start. Returns 0, or -1.
+#define SYS_GETDIR  15  // get_dir(buf, size): the path of the current folder. Returns its
+                        //   length, or -1 if it doesn't fit or the folder was deleted.
+#define SYS_TASKS   16  // list_tasks(tasks, max): fills in up to max entries. Returns how
+                        //   many tasks there are, or -1.
+#define SYS_KILL    17  // kill(id): ends a task. Returns 0, 1 if it is busy in the kernel
+                        //   and will end when that is done, or -1 if there is no such
+                        //   task, or it is the kernel's shell or this process itself.
+#define SYS_CATCH   18  // catch_ctrl_c(on): with on = 1, Ctrl+C no longer stops this
+                        //   process while it has the keyboard itself. It is a key then.
+                        //   0 turns that off. Returns 0, or -1.
+
+// Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
+// read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
+// the process anyway, in case it hangs.
+#define KEY_CTRL_C  3
 
 // The numbers (fd) that are open from the start. Files get higher ones.
 #define FD_KEYBOARD 0   // read() waits for a whole line. Only in the foreground.
@@ -44,7 +62,8 @@
 // Flags for spawn()
 #define SPAWN_KEYBOARD  1   // If we have the keyboard, the program gets it until it ends
 #define SPAWN_SURVIVE   2   // Only with SPAWN_KEYBOARD, for shells: Ctrl+C stops the
-                            // program, but not us. Otherwise it stops both.
+                            // program, but not us. Otherwise it stops both, even
+                            // if we used catch_ctrl_c().
 
 // For wait()
 #define WAIT_ANY        0   // As the id: whichever program ends first
@@ -61,9 +80,10 @@ typedef struct {
 #define END_EXIT    0       // It called exit(), or main() returned
 #define END_FAULT   1       // It did something it may not
 #define END_KILLED  2       // With the shell's kill command
-#define END_CTRL_C  3
+#define END_CTRL_C  3       // Or Ctrl+\ (see KEY_CTRL_C)
 
 #define DIR_NAME_MAX 32
+#define DIR_PATH_MAX 128    // Room for the longest path that a call takes or returns
 
 // What is in a folder, from list_dir()
 typedef struct {
@@ -71,6 +91,21 @@ typedef struct {
     unsigned long size;     // Bytes in the file
     unsigned long is_dir;   // 1 for a folder, 0 for a file
 } dir_entry_t;
+
+// A task, from list_tasks()
+typedef struct {
+    unsigned int id;        // 0 is the kernel's shell
+    unsigned int parent;    // ID of the process that started it, or 0 if none did.
+                            // That one can have ended already.
+    int state;              // STATE_...
+    int core;               // The core it runs on, or -1
+    char name[32];
+    char waiting_for[16];   // Such as "sleep", if the state is STATE_WAITING
+} task_info_t;
+
+#define STATE_READY   0     // Could run, but all cores are busy
+#define STATE_RUNNING 1
+#define STATE_WAITING 2
 
 #ifndef USER_PROGRAM
 

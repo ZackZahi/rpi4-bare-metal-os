@@ -236,6 +236,44 @@ static long sys_remove(unsigned long user_path) {
     return fs_remove(path);
 }
 
+static long sys_make_dir(unsigned long user_path) {
+    char path[FS_PATH_MAX];
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    return fs_make_dir(path);
+}
+
+static long sys_change_dir(unsigned long user_path) {
+    char path[FS_PATH_MAX];
+    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    return fs_change_dir(path);
+}
+
+static long sys_get_dir(unsigned long buf, unsigned long size) {
+    char path[FS_PATH_MAX];
+    long length = fs_current_path(path);
+    if (length < 0 || (unsigned long)length >= size) return -1;
+    return vm_copy_to_user(buf, path, length + 1) == 0 ? length : -1;
+}
+
+static long sys_list_tasks(unsigned long user_tasks, unsigned long max) {
+    task_info_t tasks[MAX_TASKS];
+    unsigned long count = task_list(tasks);
+    unsigned long n = count < max ? count : max;
+    return vm_copy_to_user(user_tasks, tasks, n * sizeof(tasks[0])) == 0 ? (long)count : -1;
+}
+
+static long sys_kill(unsigned long id) {
+    // An ID has 32 bits. Without this, the rest would be ignored.
+    if (id > 0xFFFFFFFF) return -1;
+    return task_kill(id);
+}
+
+static long sys_catch_ctrl_c(unsigned long on) {
+    if (on > 1) return -1;
+    process_catch_ctrl_c(on);
+    return 0;
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c) {
     switch (number) {
         case SYS_EXIT:   sys_exit(a); return 0;     // Never gets to the return
@@ -251,6 +289,12 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_WAIT:   return sys_wait(a, b, c);
         case SYS_LIST:   return sys_list(a, b, c);
         case SYS_REMOVE: return sys_remove(a);
+        case SYS_MAKEDIR: return sys_make_dir(a);
+        case SYS_CHDIR:  return sys_change_dir(a);
+        case SYS_GETDIR: return sys_get_dir(a, b);
+        case SYS_TASKS:  return sys_list_tasks(a, b);
+        case SYS_KILL:   return sys_kill(a);
+        case SYS_CATCH:  return sys_catch_ctrl_c(a);
         default:         return -1;
     }
 }

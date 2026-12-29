@@ -11,6 +11,9 @@
 // for a mutex. So a second lock, node_lock, protects what closing touches:
 // whether a node is in use, and how many times it is open. Lock order:
 // fs_mutex, then node_lock.
+//
+// Every process has its own current directory, which counts as open. The shell
+// has cwd below. That isn't counted: if it is removed, the shell moves up.
 
 #include "fs.h"
 #include "uart.h"
@@ -21,6 +24,7 @@
 #include "vm.h"
 
 _Static_assert(DIR_NAME_MAX == FS_NAME_MAX, "programs need room for a whole name");
+_Static_assert(DIR_PATH_MAX == FS_PATH_MAX, "programs need room for a whole path");
 
 static mutex_t fs_mutex = MUTEX_INIT;
 static spinlock_t node_lock = SPINLOCK_INIT;
@@ -30,7 +34,13 @@ static spinlock_t node_lock = SPINLOCK_INIT;
 static fs_node_t node_pool[FS_MAX_NODES];       // A node without a name is free
 
 static fs_node_t *root = 0;
-static fs_node_t *cwd = 0;
+static fs_node_t *cwd = 0;                      // The shell's current directory
+
+// Where a relative path starts
+static fs_node_t *current_dir(void) {
+    fs_files_t *files = get_current_task()->files;
+    return files ? files->cwd : cwd;
+}
 
 // ---- String helpers ----
 
@@ -89,6 +99,12 @@ static void free_if_unused(fs_node_t *node) {
     node->size = 0;
     node->capacity = 0;
     node->name[0] = '\0';
+}
+
+// A process no longer uses this file or directory. The caller holds node_lock.
+static void release_node(fs_node_t *node) {
+    node->opens--;
+    free_if_unused(node);
 }
 
 // ---- Add child to directory ----
@@ -155,7 +171,7 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
         cur = root;
         path++;
     } else {
-        cur = cwd;
+        cur = current_dir();
     }
 
     // Walk all components except the last one
@@ -171,7 +187,7 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
     if (!last_slash) {
         // No slash — basename is the whole thing, parent is cur
         fs_strncpy(basename, path, FS_NAME_MAX - 1);
-        return cur;
+        return cur->parent ? cur : 0;   // 0 if cur was removed
     }
 
     // Walk to the parent directory
@@ -181,7 +197,8 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
 
         if (fs_strcmp(comp, ".") == 0) continue;
         if (fs_strcmp(comp, "..") == 0) {
-            if (cur->parent) cur = cur->parent;
+            if (!cur->parent) return 0;     // It was removed
+            cur = cur->parent;
             continue;
         }
 
@@ -189,6 +206,7 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
         if (!child || child->type != FS_DIR) return 0;
         cur = child;
     }
+    if (!cur->parent) return 0;
 
     // Extract basename (after last slash)
     last_slash++;
@@ -220,21 +238,22 @@ fs_node_t *fs_get_cwd(void)  { return cwd; }
 // ---- Operations (the caller holds fs_mutex) ----
 
 static fs_node_t *resolve_locked(const char *path) {
-    if (!path || !path[0]) return cwd;
+    if (!path || !path[0]) return current_dir();
 
     fs_node_t *cur;
     if (path[0] == '/') {
         cur = root;
         path++;
     } else {
-        cur = cwd;
+        cur = current_dir();
     }
 
     char comp[FS_NAME_MAX];
     while (next_component(&path, comp, FS_NAME_MAX) > 0) {
         if (fs_strcmp(comp, ".") == 0) continue;
         if (fs_strcmp(comp, "..") == 0) {
-            if (cur->parent) cur = cur->parent;
+            if (!cur->parent) return 0;     // It was removed
+            cur = cur->parent;
             continue;
         }
         fs_node_t *child = find_child(cur, comp);
@@ -484,11 +503,58 @@ static int remove_locked(const char *path) {
     if (!path[0] || !names_fit(path)) return -1;
     fs_node_t *node = resolve_locked(path);
     if (!node || node == root || node->children) return -1;
+    if (!node->parent) return -1;       // Removed already, but we are still in it
     if (node->type == FS_DIR)
         remove_dir(node);
     else
         remove_child(node->parent, node);
     return 0;
+}
+
+static int make_dir_locked(const char *path) {
+    if (!path[0] || !names_fit(path)) return -1;
+    if (resolve_locked(path)) return -1;        // Also for "." and "..", which always exist
+
+    char basename[FS_NAME_MAX];
+    fs_node_t *parent = resolve_parent(path, basename);
+    if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
+    fs_node_t *dir = alloc_node(basename, FS_DIR);
+    if (!dir) return -1;
+    add_child(parent, dir);
+    return 0;
+}
+
+static int change_dir_locked(const char *path) {
+    if (!path[0] || !names_fit(path)) return -1;
+    fs_node_t *dir = resolve_locked(path);
+    if (!dir || dir->type != FS_DIR) return -1;
+
+    fs_files_t *files = get_current_task()->files;
+    unsigned long flags = spin_lock_irqsave(&node_lock);
+    dir->opens++;               // First, because it can be the one we are in
+    release_node(files->cwd);
+    files->cwd = dir;
+    spin_unlock_irqrestore(&node_lock, flags);
+    return 0;
+}
+
+static int current_path_locked(char *path) {
+    // From the last directory to the first, so fill it from the end
+    char text[FS_PATH_MAX];
+    int start = FS_PATH_MAX - 1;
+    text[start] = '\0';
+    for (fs_node_t *dir = current_dir(); dir != root; dir = dir->parent) {
+        if (!dir->parent) return -1;            // It was removed
+        int len = 0;
+        while (dir->name[len]) len++;
+        if (len + 1 > start) return -1;
+        start -= len;
+        copy_bytes(&text[start], dir->name, len);
+        text[--start] = '/';
+    }
+    if (text[start] == '\0') text[--start] = '/';       // The root itself
+    fs_strcpy(path, &text[start]);
+    return FS_PATH_MAX - 1 - start;
 }
 
 static long load_locked(const char *path, void **data) {
@@ -681,15 +747,26 @@ int fs_rm(const char *path) {
 
 fs_files_t *fs_files_create(void) {
     fs_files_t *files = kmalloc(sizeof(*files));
-    if (files)
-        for (int i = 0; i < FS_MAX_OPEN; i++)
-            files->file[i].node = 0;
+    if (!files) return 0;
+    for (int i = 0; i < FS_MAX_OPEN; i++)
+        files->file[i].node = 0;
+
+    // With the mutex, because the shell's directory can be removed at any time
+    mutex_lock(&fs_mutex);
+    unsigned long flags = spin_lock_irqsave(&node_lock);
+    files->cwd = current_dir();
+    files->cwd->opens++;
+    spin_unlock_irqrestore(&node_lock, flags);
+    mutex_unlock(&fs_mutex);
     return files;
 }
 
 void fs_files_destroy(fs_files_t *files) {
     for (int i = 0; i < FS_MAX_OPEN; i++)
         if (files->file[i].node) fs_close(&files->file[i]);
+    unsigned long flags = spin_lock_irqsave(&node_lock);
+    release_node(files->cwd);
+    spin_unlock_irqrestore(&node_lock, flags);
     kfree(files);
 }
 
@@ -702,8 +779,7 @@ int fs_open(fs_file_t *file, const char *path, unsigned int flags) {
 
 void fs_close(fs_file_t *file) {
     unsigned long flags = spin_lock_irqsave(&node_lock);
-    file->node->opens--;
-    free_if_unused(file->node);
+    release_node(file->node);
     file->node = 0;
     spin_unlock_irqrestore(&node_lock, flags);
 }
@@ -732,6 +808,27 @@ long fs_list(const char *path, unsigned long user_entries, unsigned long max) {
 int fs_remove(const char *path) {
     mutex_lock(&fs_mutex);
     int result = remove_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_make_dir(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = make_dir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_change_dir(const char *path) {
+    mutex_lock(&fs_mutex);
+    int result = change_dir_locked(path);
+    mutex_unlock(&fs_mutex);
+    return result;
+}
+
+int fs_current_path(char *path) {
+    mutex_lock(&fs_mutex);
+    int result = current_path_locked(path);
     mutex_unlock(&fs_mutex);
     return result;
 }

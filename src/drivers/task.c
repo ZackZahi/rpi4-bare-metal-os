@@ -33,6 +33,8 @@
 //     lends it to a program, which can lend it to a program that it starts, and
 //     so on. When one of them ends, the keyboard goes back to its lender. The
 //     shell sleeps until it has it back.
+//   - Ctrl+C stops the foreground process, and those that lent it the keyboard.
+//     A process can choose to survive that, or to get Ctrl+C as a key instead.
 //   - A process has a list of the programs it started (children), where bury()
 //     writes how they ended. So wait() works even if their slots are reused.
 //   - scheduler_lock protects everything here. task->cpu says which core is
@@ -47,6 +49,10 @@
 #include "memory.h"
 #include "fs.h"
 #include "elf.h"
+#include "sync.h"
+
+_Static_assert((int)STATE_READY == TASK_READY && (int)STATE_RUNNING == TASK_RUNNING &&
+               (int)STATE_WAITING == TASK_BLOCKED, "programs see the state as a number");
 
 // Trapframe size: 36 unsigned longs (x0-x30, ELR, SPSR, SP_EL0, TPIDR_EL0, padding)
 #define TRAPFRAME_SIZE 36
@@ -303,6 +309,7 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->end = (process_end_t){ END_KILLED, 0 };
     task->lender = 0;
     task->survives_ctrl_c = 0;
+    task->catches_ctrl_c = 0;
     if (child) {
         child->id = id;
         child->ended = 0;
@@ -614,6 +621,34 @@ void sched_die(void) {
 
 // ---- Task calls ----
 
+// Copy text, and fill the rest with zeroes: a program shouldn't get to see what
+// was in this memory before
+static void copy_text(char *dst, const char *src, unsigned long size) {
+    for (unsigned long i = 0; i < size; i++) {
+        dst[i] = i < size - 1 ? *src : '\0';
+        if (*src) src++;
+    }
+}
+
+int task_list(task_info_t *tasks) {
+    int count = 0;
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        task_t *task = &task_pool[i];
+        if (task->state == TASK_DEAD) continue;
+        task_info_t *info = &tasks[count++];
+        info->id = task->id;
+        info->parent = task->parent;
+        info->state = task->state;
+        info->core = task->cpu;
+        copy_text(info->name, task->name, sizeof(info->name));
+        copy_text(info->waiting_for, task->state == TASK_BLOCKED ? task->waiting_for : "",
+                  sizeof(info->waiting_for));
+    }
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+    return count;
+}
+
 // reason: END_... for its parent. Returns 0, or 1 if the task has to unlock a
 // mutex first. The caller holds scheduler_lock, and must free *remains after
 // releasing it.
@@ -646,9 +681,12 @@ int task_kill(unsigned int task_id) {
     // Don't kill self (use task_exit for that)
     task_t *task = find_task(task_id);
     int result = (task && task != get_current_task()) ? kill_locked(task, END_KILLED, &remains) : -1;
-    spin_unlock_irqrestore(&scheduler_lock, flags);
-    if (result != 0) return result;
+    spin_unlock(&scheduler_lock);
+    // Before interrupts are on again. After that the caller can be killed itself,
+    // and nobody would free this.
     free_remains(&remains);
+    irq_restore(flags);
+    if (result != 0) return result;
 
     // If it is running on another core, that core stops it when it gets the
     // interrupt. Wait for that, but not forever: the core may have crashed.
@@ -786,11 +824,8 @@ void process_wait_foreground(void) {
     }
 }
 
-int foreground_running(void) {
-    spin_lock(&scheduler_lock);
-    int running = keyboard.owner != 0;
-    spin_unlock(&scheduler_lock);
-    return running;
+void process_catch_ctrl_c(int on) {
+    get_current_task()->catches_ctrl_c = on;
 }
 
 // Stop the process that has the keyboard, and the ones that lent it, up to the
@@ -798,12 +833,20 @@ int foreground_running(void) {
 //
 // One of them may be what this interrupt interrupted. Then schedule_irq(), at
 // the end of the interrupt, leaves it.
-void foreground_kill(void) {
+int foreground_kill(int always, msgq_t *typed) {
     remains_t remains[MAX_TASKS];
     int count = 0;
 
+    // Decide and act without letting go of the lock. The keyboard could go back to
+    // a shell in between, which would then be killed instead of its program.
     spin_lock(&scheduler_lock);
     unsigned int id = keyboard.owner;
+    task_t *owner = find_unburied(id);
+    if (id == 0 || (!always && owner && owner->catches_ctrl_c)) {
+        spin_unlock(&scheduler_lock);
+        return 0;
+    }
+    typed->count = 0;       // That was for the program, not for who comes next
     while (id != 0) {
         // It can be dead already, if it was just ending by itself
         task_t *task = find_unburied(id);
@@ -819,4 +862,5 @@ void foreground_kill(void) {
 
     for (int i = 0; i < count; i++)
         free_remains(&remains[i]);
+    return 1;
 }

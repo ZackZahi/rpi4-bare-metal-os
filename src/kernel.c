@@ -612,6 +612,7 @@ static void cmd_help(void) {
     uart_puts("  Up/Down       Browse command history\n");
     uart_puts("  Tab           Auto-complete commands\n");
     uart_puts("  Ctrl+C        Cancel current input, or stop the program that runs\n");
+    uart_puts("  Ctrl+\\        Stop the program that runs, even if it ignores Ctrl+C\n");
     uart_puts("  Ctrl+U        Clear current line\n");
     uart_puts("  Ctrl+L        Clear screen\n");
 }

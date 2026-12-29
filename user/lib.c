@@ -89,6 +89,20 @@ int read_line(char *buf, int size) {
     return n;
 }
 
+int parse_number(const char *s) {
+    long n = 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        n = n * 10 + (*s - '0');
+        if (n > 0x7FFFFFFF) return 0;
+    }
+    return *s ? 0 : n;
+}
+
+int str_equal(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
 int spawn_named(char *const argv[], int flags) {
     const char *name = argv[0];
     for (const char *p = name; *p; p++)

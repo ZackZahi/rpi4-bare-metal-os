@@ -18,6 +18,7 @@ typedef enum {
 struct task;
 struct vm_space;
 struct fs_files;
+struct msgq;
 
 // List of tasks. A task is in at most one: the ready queue, the sleep list, or the waiters of a mutex or message queue.
 typedef struct {
@@ -47,7 +48,7 @@ typedef struct task {
     unsigned int mutexes_held;
     int kill_pending;           // Killed, but still holding a mutex
     struct vm_space *space;     // Private memory if it is a process, or 0
-    struct fs_files *files;     // Files it has open if it is a process, or 0
+    struct fs_files *files;     // Its open files and current folder if it is a process, or 0
 
     // Only for processes. Others are named by ID, because a slot can be reused.
     unsigned int parent;        // Process that started it, or 0 if the shell did
@@ -56,6 +57,7 @@ typedef struct task {
     process_end_t end;          // How it ended
     unsigned int lender;        // Who gets the keyboard back from it. 0 is the shell.
     int survives_ctrl_c;        // While it has lent out the keyboard
+    int catches_ctrl_c;         // While it has the keyboard itself
 } task_t;
 
 // Scheduler API
@@ -94,9 +96,15 @@ void process_wait_foreground(void);
 
 int task_is_foreground(void);           // Does the current process have the keyboard?
 
-// For the UART's interrupt handler, when Ctrl+C arrives
-int foreground_running(void);
-void foreground_kill(void);
+// For the catch_ctrl_c system call: does the current process get Ctrl+C as a key?
+void process_catch_ctrl_c(int on);
+
+// For the UART's interrupt handler, when Ctrl+C or Ctrl+\ arrives. Stops the
+// program that has the keyboard and empties the queue of typed keys. Returns 0 if
+// it did nothing, because that key is for whoever has the keyboard: the shell,
+// or a process that catches Ctrl+C.
+// always: also stop a process that catches Ctrl+C
+int foreground_kill(int always, struct msgq *typed);
 
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
@@ -133,5 +141,9 @@ void sched_die(void);
 // Task info
 task_t *get_current_task(void);  // Task running on the calling core
 task_t *get_task_pool(void);
+
+// For the list_tasks system call: describe all tasks at one moment. tasks needs
+// room for MAX_TASKS entries. Returns how many there are.
+int task_list(task_info_t *tasks);
 
 #endif // TASK_H

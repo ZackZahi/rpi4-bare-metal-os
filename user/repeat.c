@@ -2,14 +2,6 @@
 
 #include "user.h"
 
-// Returns 0 if it isn't a number
-static int parse_number(const char *s) {
-    int n = 0;
-    for (; *s >= '0' && *s <= '9' && n < 100000; s++)
-        n = n * 10 + (*s - '0');
-    return *s ? 0 : n;
-}
-
 int main(int argc, char *argv[]) {
     int times = argc > 2 ? parse_number(argv[1]) : 0;
     if (times == 0) {

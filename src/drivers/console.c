@@ -30,6 +30,12 @@ static void read_line(void) {
             uart_puts("\n");
             return;
         }
+        if (c == KEY_CTRL_C) {                  // Only if the process catches it
+            line.text[0] = '\n';
+            line.used = 1;
+            uart_puts("^C\n");
+            return;
+        }
         if (c == 0x04)                          // Ctrl+D: that's all
             return;
         if ((c == 0x7F || c == 0x08) && line.used > 0)
