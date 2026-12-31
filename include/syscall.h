@@ -46,6 +46,8 @@
                         //   Reading gives 0 once everyone has closed fds[1]. Writing
                         //   gives -1 once everyone has closed fds[0]. Returns 0, or -1.
 #define SYS_KIND    21  // fd_kind(fd): returns KIND_..., or -1 if it isn't open
+#define SYS_DISK    22  // disk_info(info): fills in a disk_info_t about the SD card, the
+                        //   folder /sd. Returns 0, or -1 if there is no card.
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
@@ -145,6 +147,12 @@ typedef struct {
         unsigned long switches; // Times it switched to another task
     } core[SYSTEM_CORES];
 } system_info_t;
+
+// The SD card, from disk_info(). In bytes.
+typedef struct {
+    unsigned long size;
+    unsigned long free;
+} disk_info_t;
 
 #ifndef USER_PROGRAM
 

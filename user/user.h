@@ -64,6 +64,9 @@ static inline int try_key(void)              { return syscall(SYS_READKEY, KEY_N
 static inline int system_info(system_info_t *info) {
     return syscall(SYS_INFO, (long)info, 0, 0);
 }
+static inline int disk_info(disk_info_t *info) {
+    return syscall(SYS_DISK, (long)info, 0, 0);
+}
 static inline int make_pipe(int fds[2])      { return syscall(SYS_PIPE, (long)fds, 0, 0); }
 static inline int fd_kind(int fd)            { return syscall(SYS_KIND, fd, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }

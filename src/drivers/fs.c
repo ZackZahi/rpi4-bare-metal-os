@@ -1,8 +1,12 @@
-// fs.c - In-memory filesystem (ramfs)
+// fs.c - The filesystem: files in RAM (ramfs), and those on the SD card in /sd
 //
 // Tree structure: each directory has a linked list of children.
 // File content is stored via kmalloc'd buffers.
 // Nodes are allocated from a static pool (no fragmentation).
+//
+// Files on the card (fat.c) only have a node while they are in use: find_child()
+// makes one when it finds a name on the card, and tidy() frees it. So the children
+// of a directory on the card are not all that it has.
 //
 // fs_mutex protects the whole tree. The public functions at the end of the
 // file lock it and call the static _locked ones, which do the work.
@@ -34,6 +38,7 @@ static spinlock_t node_lock = SPINLOCK_INIT;
 static fs_node_t node_pool[FS_MAX_NODES];       // A node without a name is free
 
 static fs_node_t *root = 0;
+static fs_node_t *card_root = 0;                // /sd, if there is a card
 
 // Where a relative path starts. For the kernel's own tasks that is the root.
 static fs_node_t *current_dir(void) {
@@ -81,6 +86,7 @@ static fs_node_t *alloc_node(const char *name, fs_node_type_t type) {
         node->size = 0;
         node->capacity = 0;
         node->opens = 0;
+        node->on_card = 0;
     }
     spin_unlock_irqrestore(&node_lock, flags);
 
@@ -90,9 +96,10 @@ static fs_node_t *alloc_node(const char *name, fs_node_type_t type) {
 }
 
 // Free a node that is in no directory, unless someone has it open. Then
-// closing it does this. The caller holds node_lock.
+// closing it does this. The caller holds node_lock. For a file on the card,
+// tidy() does it, because this can't wait for the card.
 static void free_if_unused(fs_node_t *node) {
-    if (node->parent || node->opens) return;
+    if (node->parent || node->opens || node->on_card) return;
     kfree(node->data);
     node->data = 0;
     node->size = 0;
@@ -133,10 +140,70 @@ static void remove_child(fs_node_t *dir, fs_node_t *child) {
     }
 }
 
+// ---- Files on the card ----
+
+// Free the nodes that nobody uses. The caller holds fs_mutex.
+static void tidy(void) {
+    int again = card_root != 0;
+    while (again) {
+        again = 0;
+        for (int i = 0; i < FS_MAX_NODES; i++) {
+            fs_node_t *node = &node_pool[i];
+            // Closing a file takes no mutex, so it can happen right now
+            unsigned long flags = spin_lock_irqsave(&node_lock);
+            int unused = node->name[0] && node->on_card && !node->opens && !node->children;
+            fs_node_t *parent = node->parent;
+            if (unused) {
+                if (parent) {
+                    fs_node_t **pp = &parent->children;
+                    while (*pp != node) pp = &(*pp)->next_sibling;
+                    *pp = node->next_sibling;
+                }
+                node->name[0] = '\0';
+            }
+            spin_unlock_irqrestore(&node_lock, flags);
+            if (!unused) continue;
+            if (parent) again = 1;      // Maybe it was the last one in there
+            else        fat_free(node->card.first, node->card.size);    // Now it is deleted
+        }
+    }
+}
+
+// Get the node for something on the card, or make one
+static fs_node_t *card_node(fs_node_t *dir, const fat_entry_t *entry) {
+    for (fs_node_t *child = dir->children; child; child = child->next_sibling)
+        if (child->card.sector == entry->file.sector && child->card.offset == entry->file.offset)
+            return child;
+    fs_node_t *node = alloc_node(entry->name, entry->is_dir ? FS_DIR : FS_FILE);
+    if (!node) return 0;
+    node->on_card = 1;
+    copy_bytes(&node->card, &entry->file, sizeof(node->card));     // "=" would need a memcpy()
+    add_child(dir, node);
+    return node;
+}
+
+// ---- Create a file or directory ----
+
+// The name must not exist yet. Returns 0 if it fails.
+static fs_node_t *create_child(fs_node_t *dir, const char *name, fs_node_type_t type) {
+    if (dir->on_card) {
+        fat_entry_t entry;
+        if (fat_create(&dir->card, name, type == FS_DIR, &entry) != 0) return 0;
+        return card_node(dir, &entry);
+    }
+    fs_node_t *node = alloc_node(name, type);
+    if (node) add_child(dir, node);
+    return node;
+}
+
 // ---- Find child by name in a directory ----
 
 static fs_node_t *find_child(fs_node_t *dir, const char *name) {
     if (!dir || dir->type != FS_DIR) return 0;
+    if (dir->on_card) {
+        fat_entry_t entry;
+        return fat_find(&dir->card, name, &entry) == 1 ? card_node(dir, &entry) : 0;
+    }
     fs_node_t *child = dir->children;
     while (child) {
         if (fs_strcmp(child->name, name) == 0)
@@ -280,10 +347,7 @@ static fs_node_t *mkdir_locked(const char *path) {
         return 0;
     }
 
-    fs_node_t *dir = alloc_node(basename, FS_DIR);
-    if (!dir) return 0;
-    add_child(parent, dir);
-    return dir;
+    return create_child(parent, basename, FS_DIR);
 }
 
 static fs_node_t *touch_locked(const char *path) {
@@ -304,10 +368,17 @@ static fs_node_t *touch_locked(const char *path) {
         return 0;
     }
 
-    fs_node_t *file = alloc_node(basename, FS_FILE);
-    if (!file) return 0;
-    add_child(parent, file);
-    return file;
+    return create_child(parent, basename, FS_FILE);
+}
+
+// Make a file empty. Returns 0, or -1.
+static int truncate(fs_node_t *node) {
+    if (node->on_card) return fat_truncate(&node->card);
+    kfree(node->data);
+    node->data = 0;
+    node->size = 0;
+    node->capacity = 0;
+    return 0;
 }
 
 static fs_node_t *write_locked(const char *path, const void *data, unsigned long size) {
@@ -315,6 +386,18 @@ static fs_node_t *write_locked(const char *path, const void *data, unsigned long
     if (file && file->type != FS_FILE) {
         uart_puts("write: not a file\n");
         return 0;
+    }
+    if (!file) {
+        char basename[FS_NAME_MAX];
+        fs_node_t *parent = resolve_parent(path, basename);
+        if (parent && parent->on_card) file = touch_locked(path);
+    }
+    if (file && file->on_card) {
+        if (truncate(file) != 0 || fat_write(&file->card, 0, data, size) != (long)size) {
+            uart_puts("write: the card is full or broken\n");
+            return 0;
+        }
+        return file;
     }
     if (size > FS_MAX_FILE) {
         uart_puts("write: file too big\n");
@@ -410,23 +493,60 @@ static int open_locked(const char *path, unsigned int flags) {
         char basename[FS_NAME_MAX];
         fs_node_t *parent = resolve_parent(path, basename);
         if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
-        node = alloc_node(basename, FS_FILE);
-        if (node) add_child(parent, node);
+        node = create_child(parent, basename, FS_FILE);
     }
     if (!node || node->type != FS_FILE) return -1;
+    if (node->on_card && node->card.read_only && (flags & OPEN_WRITE)) return -1;
+
+    fs_files_t *files = get_current_task()->files;
+    // A program that empties a file which it has open would lose what it was going to
+    // read: "copy a.txt A.TXT" is the same file on the card
+    if (flags & OPEN_TRUNCATE)
+        for (int i = 0; i < FS_MAX_FDS; i++)
+            if (files->file[i] && files->file[i]->node == node &&
+                (files->file[i]->flags & OPEN_READ)) return -1;
 
     int fd = add_file(node, 0, flags);
-    if (fd >= 0 && (flags & OPEN_TRUNCATE)) {
-        kfree(node->data);
-        node->data = 0;
-        node->size = 0;
-        node->capacity = 0;
+    if (fd >= 0 && (flags & OPEN_TRUNCATE) && truncate(node) != 0) {
+        fs_file_t *file = files->file[fd];
+        files->file[fd] = 0;
+        fs_close(file);
+        return -1;
     }
     return fd;
 }
 
+static long read_card(fs_file_t *file, unsigned long user_buf, unsigned long size) {
+    fat_file_t *card = &file->node->card;
+    unsigned long done = 0;
+    while (done < size && file->offset < card->size) {
+        const unsigned char *data;
+        long n = fat_read(card, file->offset, size - done, &data);
+        if (n < 0 || vm_copy_to_user(user_buf + done, data, n) != 0)
+            return done ? (long)done : -1;
+        file->offset += n;
+        done += n;
+    }
+    return done;
+}
+
+static long write_card(fs_file_t *file, const void *data, unsigned long size) {
+    fat_file_t *card = &file->node->card;
+    unsigned long offset = (file->flags & OPEN_APPEND) ? card->size : file->offset;
+    if (size == 0) return 0;
+    // If someone else made the file shorter, we are past its end
+    if (card->size < offset &&
+        fat_write(card, card->size, 0, offset - card->size) < 0) return -1;
+    if (card->size < offset) return -1;
+    long written = fat_write(card, offset, data, size);
+    if (written <= 0) return -1;
+    file->offset = offset + written;
+    return written;
+}
+
 static long read_open_locked(fs_file_t *file, unsigned long user_buf, unsigned long size) {
     fs_node_t *node = file->node;
+    if (node->on_card) return read_card(file, user_buf, size);
     if (file->offset >= node->size) return 0;
     if (size > node->size - file->offset) size = node->size - file->offset;
     if (vm_copy_to_user(user_buf, node->data + file->offset, size) != 0) return -1;
@@ -458,6 +578,7 @@ static int reserve(fs_node_t *node, unsigned long needed) {
 
 static long write_open_locked(fs_file_t *file, const void *data, unsigned long size) {
     fs_node_t *node = file->node;
+    if (node->on_card) return write_card(file, data, size);
     unsigned long offset = (file->flags & OPEN_APPEND) ? node->size : file->offset;
     if (size == 0) return 0;
     if (offset >= FS_MAX_FILE) return -1;
@@ -473,10 +594,27 @@ static long write_open_locked(fs_file_t *file, const void *data, unsigned long s
     return size;
 }
 
+static long list_card(fs_node_t *dir, unsigned long user_entries, unsigned long max) {
+    unsigned long count = 0;
+    unsigned int position = 0;
+    fat_entry_t found;
+    int result;
+    while ((result = fat_next(&dir->card, &position, &found)) > 0) {
+        if (count++ >= max) continue;   // Only count the rest
+        dir_entry_t entry = { { 0 }, found.file.size, found.is_dir };
+        fs_strcpy(entry.name, found.name);
+        if (vm_copy_to_user(user_entries + (count - 1) * sizeof(entry), &entry,
+                            sizeof(entry)) != 0)
+            return -1;
+    }
+    return result < 0 ? -1 : (long)count;
+}
+
 static long list_locked(const char *path, unsigned long user_entries, unsigned long max) {
     if (!path[0] || !names_fit(path)) return -1;
     fs_node_t *dir = resolve_locked(path);
     if (!dir || dir->type != FS_DIR) return -1;
+    if (dir->on_card) return list_card(dir, user_entries, max);
 
     unsigned long count = 0;
     for (fs_node_t *node = dir->children; node; node = node->next_sibling, count++) {
@@ -495,6 +633,14 @@ static int remove_locked(const char *path) {
     fs_node_t *node = resolve_locked(path);
     if (!node || node == root || node->children) return -1;
     if (!node->parent) return -1;       // Removed already, but we are still in it
+    if (node == card_root) return -1;
+    if (node->on_card) {
+        fat_entry_t entry;
+        unsigned int position = 0;
+        if (node->card.read_only) return -1;
+        if (node->type == FS_DIR && fat_next(&node->card, &position, &entry) != 0) return -1;
+        if (fat_remove(&node->parent->card, &node->card) != 0) return -1;
+    }
     remove_child(node->parent, node);
     return 0;
 }
@@ -506,10 +652,7 @@ static int make_dir_locked(const char *path) {
     char basename[FS_NAME_MAX];
     fs_node_t *parent = resolve_parent(path, basename);
     if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
-    fs_node_t *dir = alloc_node(basename, FS_DIR);
-    if (!dir) return -1;
-    add_child(parent, dir);
-    return 0;
+    return create_child(parent, basename, FS_DIR) ? 0 : -1;
 }
 
 static int change_dir_locked(const char *path) {
@@ -545,12 +688,33 @@ static int current_path_locked(char *path) {
     return FS_PATH_MAX - 1 - start;
 }
 
+static long load_card(fat_file_t *file, void **data) {
+    if (file->size == 0) return 0;
+    if (file->size > FS_MAX_FILE) return FS_ERR_TOO_BIG;
+    unsigned char *copy = kmalloc(file->size);
+    if (!copy) return FS_ERR_NO_MEMORY;
+    unsigned long done = 0;
+    while (done < file->size) {
+        const unsigned char *piece;
+        long n = fat_read(file, done, file->size - done, &piece);
+        if (n < 0) {
+            kfree(copy);
+            return FS_ERR_CARD;
+        }
+        copy_bytes(copy + done, piece, n);
+        done += n;
+    }
+    *data = copy;
+    return done;
+}
+
 static long load_locked(const char *path, void **data) {
     *data = 0;
     if (!names_fit(path)) return FS_ERR_NOT_FOUND;
     fs_node_t *file = resolve_locked(path);
     if (!file) return FS_ERR_NOT_FOUND;
     if (file->type != FS_FILE) return FS_ERR_IS_DIR;
+    if (file->on_card) return load_card(&file->card, data);
 
     if (file->size == 0) return 0;
     *data = kmalloc(file->size);
@@ -561,31 +725,73 @@ static long load_locked(const char *path, void **data) {
 
 // ---- Public API ----
 
+static void unlock(void) {
+    tidy();
+    mutex_unlock(&fs_mutex);
+}
+
+const char *fs_mount_card(void) {
+    fat_file_t file;
+    const char *error;
+    mutex_lock(&fs_mutex);
+    if (resolve_locked(FS_CARD_PATH)) {
+        error = "there is something else at " FS_CARD_PATH;
+    } else {
+        error = fat_mount(&file);
+        fs_node_t *node = error ? 0 : mkdir_locked(FS_CARD_PATH);
+        if (node) {
+            node->on_card = 1;
+            copy_bytes(&node->card, &file, sizeof(file));
+            node->opens = 1;            // So that it always stays
+            card_root = node;
+        } else if (!error) {
+            error = "not enough memory";
+        }
+    }
+    unlock();
+    return error;
+}
+
+void fs_sync(void) {
+    if (!card_root) return;
+    mutex_lock(&fs_mutex);
+    tidy();
+    fat_sync();
+    mutex_unlock(&fs_mutex);
+}
+
+int fs_card_space(disk_info_t *info) {
+    mutex_lock(&fs_mutex);
+    fat_space(&info->size, &info->free);
+    unlock();
+    return card_root ? 0 : -1;
+}
+
 fs_node_t *fs_resolve(const char *path) {
     mutex_lock(&fs_mutex);
     fs_node_t *result = resolve_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 fs_node_t *fs_mkdir(const char *path) {
     mutex_lock(&fs_mutex);
     fs_node_t *result = mkdir_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 fs_node_t *fs_write(const char *path, const void *data, unsigned long size) {
     mutex_lock(&fs_mutex);
     fs_node_t *result = write_locked(path, data, size);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 long fs_load(const char *path, void **data) {
     mutex_lock(&fs_mutex);
     long result = load_locked(path, data);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
@@ -618,7 +824,7 @@ void fs_files_destroy(fs_files_t *files) {
 int fs_open(const char *path, unsigned int flags) {
     mutex_lock(&fs_mutex);
     int result = open_locked(path, flags);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
@@ -626,7 +832,7 @@ int fs_open_pipe(int fds[2]) {
     // The mutex is only so that we aren't killed halfway
     mutex_lock(&fs_mutex);
     int result = open_pipe_locked(fds);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
@@ -643,48 +849,48 @@ void fs_close(fs_file_t *file) {
 long fs_read_open(fs_file_t *file, unsigned long user_buf, unsigned long size) {
     mutex_lock(&fs_mutex);
     long result = read_open_locked(file, user_buf, size);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 long fs_write_open(fs_file_t *file, const void *data, unsigned long size) {
     mutex_lock(&fs_mutex);
     long result = write_open_locked(file, data, size);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 long fs_list(const char *path, unsigned long user_entries, unsigned long max) {
     mutex_lock(&fs_mutex);
     long result = list_locked(path, user_entries, max);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 int fs_remove(const char *path) {
     mutex_lock(&fs_mutex);
     int result = remove_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 int fs_make_dir(const char *path) {
     mutex_lock(&fs_mutex);
     int result = make_dir_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 int fs_change_dir(const char *path) {
     mutex_lock(&fs_mutex);
     int result = change_dir_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }
 
 int fs_current_path(char *path) {
     mutex_lock(&fs_mutex);
     int result = current_path_locked(path);
-    mutex_unlock(&fs_mutex);
+    unlock();
     return result;
 }

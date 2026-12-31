@@ -15,6 +15,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
+* ✅ **SD card** — a FAT32 card is the folder `/sd`. Files there stay when the power is off, and any computer can read them
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
@@ -29,6 +30,8 @@ Install the required tools on macOS:
 brew install aarch64-elf-gcc
 brew install qemu
 ```
+
+`make run` also uses `python3`, once, to make an SD card for QEMU. macOS has it if you have `make`.
 
 ## Project Structure
 
@@ -53,7 +56,9 @@ rpi4-bare-metal-os/
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
 │       ├── syscall.c       - System calls and faults from user mode
-│       ├── fs.c            - In-memory filesystem (ramfs)
+│       ├── fs.c            - The filesystem: files in RAM (ramfs), and /sd on the card
+│       ├── fat.c           - FAT32, with a cache
+│       ├── sd.c            - SD card driver
 │       ├── pipe.c          - Pipes between programs
 │       ├── tar.c           - Fills the filesystem from programs.tar at boot
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
@@ -64,7 +69,7 @@ rpi4-bare-metal-os/
 │   ├── sh.c                - The shell
 │   ├── ls.c, cat.c, write.c, note.c, copy.c, touch.c, rm.c, mkdir.c, rmdir.c
 │   ├── grep.c, head.c, wc.c, more.c - For the output of other programs
-│   ├── info.c, time.c, mem.c, cpus.c, top.c - Show what the system is doing
+│   ├── info.c, time.c, mem.c, disk.c, cpus.c, top.c - Show what the system is doing
 │   ├── repeat.c, together.c, burn.c - Start other programs
 │   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c
 ├── include/
@@ -81,9 +86,13 @@ rpi4-bare-metal-os/
 │   ├── syscall.h
 │   ├── elf.h
 │   ├── fs.h
+│   ├── fat.h
+│   ├── sd.h
 │   ├── pipe.h
 │   ├── tar.h
 │   └── smp.h
+├── tools/make_sdcard.py    - Makes an empty SD card for QEMU
+├── sdcard.img              - That card, with your files (not in git)
 ├── build/                  - Build artifacts
 ├── linker.ld
 ├── Makefile
@@ -122,7 +131,9 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  30 files
+  31 files
+Looking for an SD card...
+  In /sd: 62 MB free of 62 MB
 
 Ready!
 Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
@@ -131,6 +142,30 @@ rpi4:/> _
 ```
 
 Press `Ctrl+A` then `X` to exit QEMU.
+
+## SD Card
+
+Everything in `/sd` is on the SD card and is still there after a reboot. The rest of the filesystem is in RAM.
+
+```
+rpi4:/> echo remember this > /sd/note.txt
+```
+
+In QEMU, the card is the file `sdcard.img`. The first `make run` makes an empty one of 64MB, and `make clean` leaves it alone. To start again with an empty card, delete the file.
+
+To exchange files with your computer, quit QEMU first: only one of them can use the card at a time. Then, on macOS:
+
+```
+open sdcard.img                                  # It appears in Finder as "RPI4 SD"
+cp build/rootfs/bin/hello "/Volumes/RPI4 SD/"    # Such as a program
+hdiutil detach "/Volumes/RPI4 SD"                # Before the next make run
+```
+
+Now `/sd/hello` runs that program.
+
+* **Names** can have 31 characters. A longer one, or one with letters like é, appears as its short name, such as `LETTER~1.TXT`. Capitals make no difference, and `" * : < > ? \ |` aren't allowed
+* **Sudden power loss** — what a program wrote is on the card when it has ended or closed the file, or else after about a second. Files from before that are safe. What was being written can be cut off, and then some space can stay in use until a computer repairs the card
+* **Format** — FAT32 in a normal (MBR) partition. New files get the date 1 January 1980, because the OS has no clock
 
 ## Shell Commands
 
@@ -208,6 +243,7 @@ There are no variables, `if` or loops yet.
 | `info` | CPU, cores, memory |
 | `time` | How long the system has been on |
 | `mem` | Memory statistics |
+| `disk` | How much room there is on the SD card |
 | `cpus` | What each core is doing |
 | `top` | Live list of tasks (any key to stop) |
 | `sh` | Another shell inside this one, until `exit` |
@@ -284,12 +320,13 @@ rpi4:/docs> cat hello.txt
 Hello from bare metal!
 
 rpi4:/docs> sleep 60000 &
-Started sleep as task 14
+Started sleep as task 15
 rpi4:/docs> ps
 ID    PARENT  NAME            STATE    CORE  WAITING FOR
 0     0       kernel          waiting  -     program
-1     0       sh              running  0
-14    1       sleep           waiting  -     sleep, 57210 ms left
+1     0       card            waiting  -     sleep, 641 ms left
+2     0       sh              running  0
+15    2       sleep           waiting  -     sleep, 57210 ms left
 ```
 
 ## How It Works
@@ -328,7 +365,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe` and `fd_kind`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind` and `disk_info`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
 * **Foreground** — one process at a time has the keyboard: the shell at its prompt, or the program that it waits for. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys, and `try_key()` doesn't wait for one
@@ -350,9 +387,19 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults
 * **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
 
+### The SD Card
+
+Three parts work on top of each other:
+
+1. **sd.c** gives the card commands to read and write sectors of 512 bytes. On the Pi 4 the card is connected to the EMMC2 controller, in QEMU to EMMC1
+2. **fat.c** finds files in those sectors. It has a cache of 128 sectors, and collects changes there. It writes them in a safe order: first content, then the table of clusters, then folders. So nothing on the card leads to something that isn't there yet
+3. **fs.c** connects it to the rest: `open()`, `read()`, `list_dir()` and the others work the same in `/sd`
+
+The kernel's task `card` writes changes to the card every second, for programs that run long or were killed. If the card can't be written any more, `/sd` stops working until the next boot, so that it can't get worse.
+
 ### Loading a Program
 
-The filesystem is in RAM and starts empty. `make` puts the programs in `programs.tar`, which QEMU (or the Pi's firmware) loads at `0x08000000`, next to the kernel. At boot, `tar.c` copies its files into the filesystem.
+Except for `/sd`, the filesystem is in RAM and starts empty. `make` puts the programs in `programs.tar`, which QEMU (or the Pi's firmware) loads at `0x08000000`, next to the kernel. At boot, `tar.c` copies its files into the filesystem.
 
 To run `NAME`, the kernel reads `/bin/NAME`, an ELF file as the linker wrote it. `elf.c` checks it, gives the process memory for each segment in the file with the right permissions, and copies the segments there:
 
@@ -399,6 +446,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 16 tasks
 * **Memory**: 64MB managed, 4KB pages, 256KB kmalloc heap
 * **Filesystem**: In-memory ramfs, 128 nodes, 1MB max file size
+* **SD card**: FAT32, up to 4GB per file, 25 MHz with 4 data lines, no DMA
 
 ## Debugging
 

@@ -1,5 +1,6 @@
 # config.txt - Raspberry Pi 4 firmware settings for this OS
-# Copy to the root of the SD card's FAT32 boot partition
+# Copy to the root of the SD card's FAT32 boot partition. The OS shows that partition as
+# the folder /sd, with this file in it.
 
 # Boot kernel8.img in 64-bit mode at the address it is linked for
 arm_64bit=1

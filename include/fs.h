@@ -1,7 +1,7 @@
-// fs.h - In-memory filesystem (ramfs)
+// fs.h - The filesystem
 //
-// Simple tree-structured filesystem stored entirely in RAM.
-// Supports directories and files with read/write content.
+// One tree of directories and files. What is in /sd is on the SD card (fat.h) and
+// stays there. Everything else is in RAM (ramfs) and starts empty at every boot.
 //
 // Path format: /dir/subdir/file (absolute paths, '/' as root)
 //
@@ -12,11 +12,14 @@
 #define FS_H
 
 #include "syscall.h"
+#include "fat.h"
 
 #define FS_NAME_MAX     32      // Max filename length
 #define FS_PATH_MAX     128     // Max path length
-#define FS_MAX_NODES    128     // Max total files + directories
-#define FS_MAX_FILE     (1024 * 1024)   // Max file content size
+#define FS_MAX_NODES    128     // Max total files + directories in RAM. Those on the
+                                // card only count while they are in use.
+#define FS_MAX_FILE     (1024 * 1024)   // Max file size in RAM, and for fs_load()
+#define FS_CARD_PATH    "/sd"
 
 typedef enum {
     FS_FILE,
@@ -30,16 +33,29 @@ typedef struct fs_node {
     // For directories: linked list of children
     struct fs_node *children;
     struct fs_node *next_sibling;
-    // For files: content
+    // For files in RAM: content
     char *data;
     unsigned long size;
     unsigned long capacity;     // Bytes that data has room for
     unsigned int opens;         // How many times programs have it open, or are in
                                 // it if it is a directory
+    int on_card;                // It is on the SD card. Then it is described by this,
+    fat_file_t card;            // and not by data, size and capacity.
 } fs_node_t;
 
 // Initialize filesystem with root directory
 void fs_init(void);
+
+// Find the SD card and show it as the directory FS_CARD_PATH. Returns 0, or what went
+// wrong. Call it once. Needs the scheduler and interrupts.
+const char *fs_mount_card(void);
+
+// What programs write to the card is in memory first. This makes sure that it is on
+// the card. It is called when a program ends or closes a file, and once a second.
+void fs_sync(void);
+
+// For the disk_info system call. Returns 0, or -1 if there is no card.
+int fs_card_space(disk_info_t *info);
 
 // Path resolution: returns node at path, or 0 if not found
 // Supports absolute (/foo/bar) and relative (foo/bar) paths. Relative ones start
@@ -58,6 +74,8 @@ fs_node_t *fs_write(const char *path, const void *data, unsigned long size);
 #define FS_ERR_NOT_FOUND (-1)
 #define FS_ERR_IS_DIR    (-2)
 #define FS_ERR_NO_MEMORY (-3)
+#define FS_ERR_TOO_BIG   (-4)
+#define FS_ERR_CARD      (-5)
 
 // Copy a whole file into new memory, which the caller has to kfree(). Returns
 // the file's size, or an error. *data is 0 if there is nothing to free.

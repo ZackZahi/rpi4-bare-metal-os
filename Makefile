@@ -27,6 +27,8 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/elf.o \
        $(BUILD_DIR)/tar.o \
        $(BUILD_DIR)/fs.o \
+       $(BUILD_DIR)/fat.o \
+       $(BUILD_DIR)/sd.o \
        $(BUILD_DIR)/pipe.o \
        $(BUILD_DIR)/smp.o \
        $(BUILD_DIR)/smp_entry.o
@@ -88,28 +90,38 @@ $(ELF): $(OBJS) linker.ld
 $(TARGET): $(ELF)
 	$(ARMGNU)-objcopy $(ELF) -O binary $(TARGET)
 
+# The SD card for QEMU. It is only made if it isn't there, and `make clean` leaves it
+# alone, because it has your files.
+SDCARD = sdcard.img
+USE_SDCARD = -drive file=$(SDCARD),if=sd,format=raw
+
+$(SDCARD):
+	python3 tools/make_sdcard.py $@
+
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
 # With "mon:", Ctrl+C goes to the OS. Without it, that would end QEMU, which now
 # takes Ctrl+A and then X.
-run: $(TARGET) $(PROGRAMS_TAR)
+run: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 	qemu-system-aarch64 \
 		-M raspi4b \
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
+		$(USE_SDCARD) \
 		-serial mon:stdio
 
-debug: $(TARGET) $(PROGRAMS_TAR)
+debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 	qemu-system-aarch64 \
 		-M raspi4b \
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
+		$(USE_SDCARD) \
 		-serial mon:stdio \
 		-S -s
 
 clean:
-	rm -rf $(BUILD_DIR) *.elf *.img $(PROGRAMS_TAR)
+	rm -rf $(BUILD_DIR) $(ELF) $(TARGET) $(PROGRAMS_TAR)
 
 .PHONY: all clean run debug

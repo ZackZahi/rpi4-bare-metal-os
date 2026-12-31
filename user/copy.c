@@ -8,15 +8,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Opening the second one empties it, so that would lose a file copied to
-    // itself. Same text is the simple case of that.
-    const char *a = argv[1], *b = argv[2];
-    while (*a && *a == *b) { a++; b++; }
-    if (*a == *b) {
-        print_error("copy: that is the same file\n");
-        return 1;
-    }
-
     int from = open(argv[1], OPEN_READ);
     if (from < 0) {
         print_error("copy: can't open %s\n", argv[1]);
@@ -24,7 +15,8 @@ int main(int argc, char *argv[]) {
     }
     int to = open(argv[2], OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE);
     if (to < 0) {
-        print_error("copy: can't create %s\n", argv[2]);
+        // The kernel doesn't empty a file that we have open to read
+        print_error("copy: can't write to %s, or it is the same file\n", argv[2]);
         return 1;
     }
 

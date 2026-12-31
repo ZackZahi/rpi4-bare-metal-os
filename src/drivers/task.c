@@ -420,6 +420,8 @@ static const char *load_program(vm_space_t *space, const char *path, int argc,
     long size = fs_load(path, &file);
     if (size == FS_ERR_NOT_FOUND) return "no such file";
     if (size == FS_ERR_IS_DIR)    return "is a directory";
+    if (size == FS_ERR_TOO_BIG)   return "the file is too big";
+    if (size == FS_ERR_CARD)      return "can't read the card";
     if (size < 0)                 return "not enough memory";
 
     const char *error = elf_load(space, file, size, &start->entry);
@@ -782,6 +784,8 @@ void task_exit(void) {
 // ---- Processes that start others ----
 
 void process_exit(int reason, int code) {
+    // When the prompt is back, what the program wrote should be on the SD card
+    fs_sync();
     // If we were killed just before this, that is what counts: then this
     // doesn't return
     sched_lock("process_exit");

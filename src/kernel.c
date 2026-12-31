@@ -140,6 +140,36 @@ static void run_shell(void) {
     uart_puts("It stopped 3 times right after it started, so I'm giving up.\n");
 }
 
+// ========== SD Card ==========
+
+// Most files get to the card when the program that wrote them ends. This is for
+// programs that go on for long, or were killed.
+static void card_task(void) {
+    while (1) {
+        task_sleep(1000);
+        fs_sync();
+    }
+}
+
+static void mount_card(void) {
+    uart_puts("Looking for an SD card...\n  ");
+    const char *error = fs_mount_card();
+    if (error) {
+        uart_puts("Can't use it: ");
+        uart_puts(error);
+        uart_puts("\n");
+        return;
+    }
+    disk_info_t info;
+    fs_card_space(&info);
+    uart_puts("In " FS_CARD_PATH ": ");
+    uart_put_dec(info.free / (1024 * 1024));
+    uart_puts(" MB free of ");
+    uart_put_dec(info.size / (1024 * 1024));
+    uart_puts(" MB\n");
+    task_create(card_task, "card");
+}
+
 // ========== Kernel Entry Point ==========
 
 void kernel_main(void) {
@@ -201,6 +231,8 @@ void kernel_main(void) {
         uart_put_hex(PROGRAMS_TAR_ADDR);
         uart_puts(", so there are no programs to run\n");
     }
+
+    mount_card();
 
     uart_puts("\nReady!\n");
     while (1) {

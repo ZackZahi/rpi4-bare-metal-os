@@ -118,6 +118,7 @@ static long sys_close(unsigned long fd) {
     get_current_task()->files->file[fd] = 0;
     fs_close(file);
     irq_restore(flags);
+    fs_sync();
     return 0;
 }
 
@@ -314,6 +315,12 @@ static long sys_info(unsigned long user_info) {
     return vm_copy_to_user(user_info, &info, sizeof(info));
 }
 
+static long sys_disk(unsigned long user_info) {
+    disk_info_t info;
+    if (fs_card_space(&info) != 0) return -1;
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c,
                        unsigned long d) {
     switch (number) {
@@ -339,6 +346,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_INFO:   return sys_info(a);
         case SYS_PIPE:   return sys_pipe(a);
         case SYS_KIND:   return sys_kind(a);
+        case SYS_DISK:   return sys_disk(a);
         default:         return -1;
     }
 }

@@ -670,6 +670,8 @@ static const char help[] =
     "  touch FILES     Create empty files\n"
     "  rm PATHS        Delete files and empty folders\n"
     "  mkdir, rmdir    Create or delete folders\n"
+    "  disk            Show how much room there is on the SD card, the folder /sd.\n"
+    "                  Only what is in there is still there after a reboot\n"
     "\nWith a file, or after | :\n"
     "  grep TEXT       Show only the lines that contain a text\n"
     "  head N          Show only the first N lines\n"
