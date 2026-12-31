@@ -78,6 +78,13 @@ unsigned long timer_get_tick_count(void) {
     return tick_count;
 }
 
+unsigned long timer_get_us(void) {
+    // In two parts, because ticks * 1000000 would be too big after a few days
+    unsigned long freq = timer_get_frequency();
+    unsigned long ticks = timer_get_ticks();
+    return ticks / freq * 1000000 + ticks % freq * 1000000 / freq;
+}
+
 void timer_delay_ms(unsigned int ms) {
     unsigned long freq = timer_get_frequency();
     unsigned long start = timer_get_ticks();

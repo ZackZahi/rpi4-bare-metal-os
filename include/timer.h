@@ -26,6 +26,9 @@ unsigned long timer_get_frequency(void);
 // Get current timer ticks
 unsigned long timer_get_ticks(void);
 
+// Microseconds since the timer started, at power-on
+unsigned long timer_get_us(void);
+
 // Delay for specified milliseconds (polling-based)
 void timer_delay_ms(unsigned int ms);
 

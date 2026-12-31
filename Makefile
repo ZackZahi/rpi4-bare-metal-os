@@ -13,6 +13,7 @@ ASMFLAGS =
 OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/vectors.o \
        $(BUILD_DIR)/kernel.o \
+       $(BUILD_DIR)/monitor.o \
        $(BUILD_DIR)/uart.o \
        $(BUILD_DIR)/console.o \
        $(BUILD_DIR)/timer.o \
@@ -26,6 +27,7 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/elf.o \
        $(BUILD_DIR)/tar.o \
        $(BUILD_DIR)/fs.o \
+       $(BUILD_DIR)/pipe.o \
        $(BUILD_DIR)/smp.o \
        $(BUILD_DIR)/smp_entry.o
 
@@ -88,13 +90,15 @@ $(TARGET): $(ELF)
 
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
+# With "mon:", Ctrl+C goes to the OS. Without it, that would end QEMU, which now
+# takes Ctrl+A and then X.
 run: $(TARGET) $(PROGRAMS_TAR)
 	qemu-system-aarch64 \
 		-M raspi4b \
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
-		-serial stdio
+		-serial mon:stdio
 
 debug: $(TARGET) $(PROGRAMS_TAR)
 	qemu-system-aarch64 \
@@ -102,7 +106,7 @@ debug: $(TARGET) $(PROGRAMS_TAR)
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
-		-serial stdio \
+		-serial mon:stdio \
 		-S -s
 
 clean:

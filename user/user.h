@@ -17,6 +17,17 @@ static inline long syscall(long number, long a, long b, long c) {
     return x0;
 }
 
+// With SPAWN_FILES, spawn has a fourth argument
+static inline int spawn_with(const char *path, char *const argv[], int flags, const int fds[3]) {
+    register long x8 asm("x8") = SYS_SPAWN;
+    register long x0 asm("x0") = (long)path;
+    register long x1 asm("x1") = (long)argv;
+    register long x2 asm("x2") = flags | SPAWN_FILES;
+    register long x3 asm("x3") = (long)fds;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+
 static inline long write(int fd, const void *buf, unsigned long size) {
     return syscall(SYS_WRITE, fd, (long)buf, size);
 }
@@ -49,6 +60,12 @@ static inline int list_tasks(task_info_t *tasks, unsigned long max) {
 static inline int kill(int id)               { return syscall(SYS_KILL, id, 0, 0); }
 static inline int catch_ctrl_c(int on)       { return syscall(SYS_CATCH, on, 0, 0); }
 static inline int read_key(void)             { return syscall(SYS_READKEY, 0, 0, 0); }
+static inline int try_key(void)              { return syscall(SYS_READKEY, KEY_NOWAIT, 0, 0); }
+static inline int system_info(system_info_t *info) {
+    return syscall(SYS_INFO, (long)info, 0, 0);
+}
+static inline int make_pipe(int fds[2])      { return syscall(SYS_PIPE, (long)fds, 0, 0); }
+static inline int fd_kind(int fd)            { return syscall(SYS_KIND, fd, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
 static inline int getpid(void)               { return syscall(SYS_GETPID, 0, 0, 0); }
 static inline void yield(void)               { syscall(SYS_YIELD, 0, 0, 0); }
@@ -60,31 +77,62 @@ static inline void __attribute__((noreturn)) exit(int code) {
 
 // ---- lib.c ----
 
-// Understands %s, %d, %u, %p and %%. Prints up to 128 characters at a time, so
+// Understands %s, %d, %u, %lu, %p and %%. A minus sign and a number, as in %-16s,
+// add spaces after it up to that width. Prints up to 128 characters at a time, so
 // a line shorter than that can't get mixed with other output.
+//
+// If the output can't be written, the program ends: the file is full, or it is a
+// pipe and nobody reads it any more, such as in "cat big.txt | head 3".
 void printf(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+// The same, to FD_ERRORS: seen on the screen even if the output goes to a file
+void print_error(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+// Print text of any length, with the same rule as printf()
+void print_text(const char *text, unsigned long size);
+
+// Where the above go. A shell changes these for the commands that it runs itself.
+// Unless it is FD_OUTPUT, a write that fails doesn't end the program.
+extern int output_fd, error_fd;
 
 unsigned long str_len(const char *s);
 
 // Write all of it. Returns 0, or -1 if that failed.
 int write_all(int fd, const char *data, unsigned long size);
 
-// Read a line that the user types, without the '\n'. What doesn't fit is left for
-// the next call. Returns its length, or -1 if there is no more input.
-int read_line(char *buf, int size);
+// Reads lines from a file, a pipe or the keyboard. Start with { fd } and the rest 0.
+typedef struct {
+    int fd;
+    int used, next;             // Bytes in data, and how many of those are read
+    char data[512];
+} reader_t;
+
+// Read a line, without the '\n'. What doesn't fit is left for the next call. Returns
+// its length, or -1 if there is no more input.
+int read_line(reader_t *reader, char *buf, int size);
 
 // Read a whole number above 0. Returns 0 if the text is anything else, or too big.
 int parse_number(const char *s);
 
 int str_equal(const char *a, const char *b);
 
-// spawn() for a program that is named as in the shell's run command: argv[0]
-// without a '/' is a program in /bin, and anything else is the path of a file
+// Does text contain part?
+int str_contains(const char *text, const char *part);
+
+// The file of a program that is named as in the shell: a name without a '/' is a
+// program in /bin, and anything else is a path already. buf needs room for
+// DIR_PATH_MAX characters. Returns buf, or 0 if the name is too long.
+const char *program_path(const char *name, char *buf);
+
+// spawn() for a program that is named like that in argv[0]
 int spawn_named(char *const argv[], int flags);
 
 // Describe how a program ended, such as "exited with code 1". buf needs room for
 // END_TEXT_MAX characters. Returns buf.
 #define END_TEXT_MAX 32
 const char *end_text(const process_end_t *end, char *buf);
+
+// Print a table of all tasks. Returns how many there are, or -1.
+int print_tasks(void);
 
 #endif // USER_H

@@ -170,9 +170,10 @@ void uart_put_dec(unsigned long value) {
 // If rx_queue fills up, the handler turns the interrupt off and leaves the
 // rest in the FIFO. Reading a byte makes room, so that turns it on again.
 //
-// Ctrl+C doesn't go in the queue while the shell is waiting for a program. The
+// Ctrl+C doesn't go in the queue while a program has the keyboard. The
 // handler kills the program itself, which also works if that never reads. Only a
-// program that asked for it gets Ctrl+C as a key. Then Ctrl+\ still kills it.
+// program that asked for it, like the shell, gets Ctrl+C as a key. Ctrl+\ kills
+// that one too.
 
 #define RX_QUEUE_SIZE   256
 #define CTRL_BACKSLASH  0x1C

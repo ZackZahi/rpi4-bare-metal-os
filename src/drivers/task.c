@@ -29,11 +29,13 @@
 //     never in the queue.
 //   - Switching task also switches to its page tables (vm.c). A process's
 //     memory is freed once no core uses those tables any more.
-//   - One process at a time has the keyboard: the foreground process. The shell
-//     lends it to a program, which can lend it to a program that it starts, and
-//     so on. When one of them ends, the keyboard goes back to its lender. The
-//     shell sleeps until it has it back.
-//   - Ctrl+C stops the foreground process, and those that lent it the keyboard.
+//   - One process at a time has the keyboard: the foreground process. The kernel's
+//     own task (task 0) lends it to the shell, which lends it to a program that it
+//     starts, and so on. When one of them ends, the keyboard goes back to its
+//     lender. Task 0 sleeps until it has it back.
+//   - Programs that are connected by pipes share the keyboard. They are a job, and
+//     the lender gets it back when the last one has ended.
+//   - Ctrl+C stops the foreground job, and those that lent it the keyboard.
 //     A process can choose to survive that, or to get Ctrl+C as a key instead.
 //   - A process has a list of the programs it started (children), where bury()
 //     writes how they ended. So wait() works even if their slots are reused.
@@ -67,10 +69,13 @@ static unsigned int next_task_id = 0;
 // goes to a different one
 static int core_kicked[NUM_CORES];
 
+static const char sleep_reason[] = "sleep";     // task->waiting_for in task_sleep()
+
 // Who has the keyboard
 static struct {
-    unsigned int owner; // Task ID. 0 is the shell.
-    int interrupted;    // Ctrl+C stopped everything up to the shell
+    unsigned int owner; // The job that has it. 0 is the kernel's own task.
+    unsigned int first; // The process that task 0 lent it to: the shell
+    process_end_t end;  // How that one ended
     task_t *waiter;     // Task in process_wait_foreground(), or 0
 } keyboard;
 
@@ -212,17 +217,17 @@ void scheduler_init(void) {
     sleep_list.head = 0;
     next_task_id = 0;
 
-    // Adopt current context as task 0 ("shell")
-    task_t *shell = &task_pool[0];
-    shell->id = next_task_id++;
-    shell->state = TASK_RUNNING;
-    shell->cpu = 0;
-    strcpy_local(shell->name, "shell");
-    shell->sp = 0;
+    // Adopt current context as task 0. It starts the shell, and waits for it.
+    task_t *kernel = &task_pool[0];
+    kernel->id = next_task_id++;
+    kernel->state = TASK_RUNNING;
+    kernel->cpu = 0;
+    strcpy_local(kernel->name, "kernel");
+    kernel->sp = 0;
 
-    set_current_task(shell);
+    set_current_task(kernel);
 
-    // Core 0's own context is the shell, so its idle task starts from scratch
+    // Core 0's own context is task 0, so its idle task starts from scratch
     init_idle_task(0);
     init_task_trapframe(&idle_tasks[0], idle_loop, 0);
 }
@@ -237,7 +242,7 @@ void scheduler_init_core(unsigned int core_id) {
 
 // Find a live task. The caller holds scheduler_lock.
 static task_t *find_task(unsigned int task_id) {
-    // Start at 1: slot 0 is the shell
+    // Start at 1: slot 0 is the kernel's own task
     for (int i = 1; i < MAX_TASKS; i++)
         if (task_pool[i].id == task_id && task_pool[i].state != TASK_DEAD)
             return &task_pool[i];
@@ -248,6 +253,28 @@ static task_t *find_task(unsigned int task_id) {
 static task_t *find_unburied(unsigned int task_id) {
     for (int i = 1; i < MAX_TASKS; i++)
         if (task_pool[i].id == task_id &&
+            (task_pool[i].state != TASK_DEAD || task_pool[i].cpu >= 0))
+            return &task_pool[i];
+    return 0;
+}
+
+#define NO_JOB 0xFFFFFFFF       // For a process on a core that has crashed
+
+// Find another task in the same job, as long as it isn't buried
+static task_t *find_other_in_job(const task_t *task) {
+    for (int i = 1; i < MAX_TASKS; i++) {
+        task_t *other = &task_pool[i];
+        if (other != task && other->job == task->job && task->job != NO_JOB &&
+            (other->state != TASK_DEAD || other->cpu >= 0))
+            return other;
+    }
+    return 0;
+}
+
+// Find a program that has the keyboard from this task
+static task_t *find_borrower(const task_t *lender) {
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (lender->id != 0 && task_pool[i].lender == lender->id && task_pool[i].job != NO_JOB &&
             (task_pool[i].state != TASK_DEAD || task_pool[i].cpu >= 0))
             return &task_pool[i];
     return 0;
@@ -307,6 +334,7 @@ static int create_task(const char *name, void (*entry_point)(void),
         task->children[i].id = 0;
     task->child_queue.head = 0;
     task->end = (process_end_t){ END_KILLED, 0 };
+    task->job = id;
     task->lender = 0;
     task->survives_ctrl_c = 0;
     task->catches_ctrl_c = 0;
@@ -317,11 +345,13 @@ static int create_task(const char *name, void (*entry_point)(void),
     }
 
     // Before it can run, or its first read could come too early
-    if ((spawn_flags & SPAWN_KEYBOARD) && keyboard.owner == self->id) {
+    task_t *borrower = (spawn_flags & SPAWN_JOIN) ? find_borrower(self) : 0;
+    if (borrower || ((spawn_flags & SPAWN_KEYBOARD) && keyboard.owner == self->job)) {
+        if (borrower) task->job = borrower->job;
+        else          keyboard.owner = id;
         task->lender = self->id;
         self->survives_ctrl_c = (spawn_flags & SPAWN_SURVIVE) != 0;
-        keyboard.owner = id;
-        keyboard.interrupted = 0;
+        if (self->id == 0) keyboard.first = id;
         if (child) child->has_keyboard = 1;
     }
 
@@ -401,7 +431,7 @@ static const char *load_program(vm_space_t *space, const char *path, int argc,
 }
 
 int process_create(const char *path, int argc, const char *const argv[], int flags,
-                   const char **error) {
+                   const int *fds, const char **error) {
     // The task is named after the file, without the directories
     const char *file_name = path;
     for (const char *p = path; *p; p++)
@@ -412,7 +442,7 @@ int process_create(const char *path, int argc, const char *const argv[], int fla
         name[n] = file_name[n];
     name[n] = '\0';
 
-    remains_t memory = { vm_create(), fs_files_create() };
+    remains_t memory = { vm_create(), fs_files_create(fds) };
     if (!memory.space) {
         *error = "too many processes";
     } else if (!memory.files) {
@@ -446,24 +476,29 @@ static void tell_parent(task_t *task) {
         sched_wake(parent);
 }
 
-// The keyboard goes back to whoever lent it to this process
+// A process has ended. If it was the last one of the job that has the keyboard, that
+// goes back to whoever lent it.
 static void return_keyboard(task_t *task) {
-    // If it had lent it out itself, its own lender takes its place
+    if (keyboard.first == task->id) keyboard.end = task->end;
+
+    // If it had lent the keyboard to others, they will give it to the rest of its
+    // job. If there is nobody else, its own lender takes its place.
+    task_t *other = find_other_in_job(task);
     for (int i = 1; i < MAX_TASKS; i++)
         if (task_pool[i].lender == task->id)
-            task_pool[i].lender = task->lender;
+            task_pool[i].lender = other ? other->id : task->lender;
 
-    if (keyboard.owner != task->id) return;
-    keyboard.owner = task->lender;
+    if (keyboard.owner != task->job || other) return;
+    task_t *lender = task->lender ? find_unburied(task->lender) : 0;
+    keyboard.owner = lender ? lender->job : 0;
 
-    task_t *owner = keyboard.owner ? find_task(keyboard.owner) : 0;
-    if (owner) {
+    if (lender && lender->state != TASK_DEAD) {
         for (int i = 0; i < MAX_CHILDREN; i++)
-            owner->children[i].has_keyboard = 0;
-        if (sched_dequeue(&owner->child_queue))
-            sched_wake(owner);
+            lender->children[i].has_keyboard = 0;
+        if (sched_dequeue(&lender->child_queue))
+            sched_wake(lender);
     }
-    // The shell isn't in the list if it has woken up just now by itself
+    // Task 0 isn't in the list if it has woken up just now by itself
     if (keyboard.owner == 0 && keyboard.waiter && keyboard.waiter->queue == &sleep_list) {
         queue_remove(keyboard.waiter);
         sched_wake(keyboard.waiter);
@@ -503,7 +538,7 @@ static unsigned long switch_from(task_t *prev, unsigned long sp, remains_t *rema
             queue_push(&ready_queue, prev);
     }
 
-    // First, because if it wakes the shell, this core can run that next. Its
+    // First, because if it wakes another task, this core can run that next. Its
     // page tables are still loaded, but nothing is freed until we are done here.
     if (prev->state == TASK_DEAD)
         bury(prev, remains);
@@ -598,9 +633,9 @@ void sched_wake(task_t *task) {
     task->state = TASK_READY;
     queue_push(&ready_queue, task);
 
-    // Find an idle core for it. If this core is idle, we are in an
-    // interrupt on it and about to pick a task anyway. If all are busy, the task
-    // waits for the next core to finish its quantum or block.
+    // Find an idle core for it. That can be this one: it is in an interrupt, or just
+    // left a task that ended. If all are busy, the task waits for the next core to
+    // finish its quantum or block.
     unsigned int self = smp_core_id();
     for (unsigned int i = 0; i < NUM_CORES; i++) {
         unsigned int core = (self + i) % NUM_CORES;
@@ -608,8 +643,7 @@ void sched_wake(task_t *task) {
             !smp_get_core_info(core)->online)
             continue;
         core_kicked[core] = 1;
-        if (core != self)
-            gic_send_sgi(core, GIC_SGI_RESCHEDULE);
+        gic_send_sgi(core, GIC_SGI_RESCHEDULE);
         return;
     }
 }
@@ -633,6 +667,7 @@ static void copy_text(char *dst, const char *src, unsigned long size) {
 int task_list(task_info_t *tasks) {
     int count = 0;
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    unsigned long now = timer_get_ticks();
     for (int i = 0; i < MAX_TASKS; i++) {
         task_t *task = &task_pool[i];
         if (task->state == TASK_DEAD) continue;
@@ -644,6 +679,10 @@ int task_list(task_info_t *tasks) {
         copy_text(info->name, task->name, sizeof(info->name));
         copy_text(info->waiting_for, task->state == TASK_BLOCKED ? task->waiting_for : "",
                   sizeof(info->waiting_for));
+        // Task 0 is in the sleep list too while it waits for the shell
+        int sleeps = task->queue == &sleep_list && task->waiting_for == sleep_reason;
+        info->sleep_left = sleeps && task->sleep_until > now ?
+                           (task->sleep_until - now) / timer_ms_to_ticks(1) : 0;
     }
     spin_unlock_irqrestore(&scheduler_lock, flags);
     return count;
@@ -673,7 +712,7 @@ static int kill_locked(task_t *task, int reason, remains_t *remains) {
 }
 
 // Kill a task by ID (see task.h for the return values).
-// Cannot kill the shell (task 0) or the calling task via this API.
+// Cannot kill the kernel's own task (0) or the calling task via this API.
 int task_kill(unsigned int task_id) {
     remains_t remains = { 0, 0 };
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
@@ -724,7 +763,7 @@ static void sleep_until(unsigned long wake_time, const char *waiting_for) {
 void task_sleep(unsigned int ms) {
     unsigned long wake_time = timer_get_ticks() + timer_ms_to_ticks(ms);
     unsigned long flags = sched_lock("task_sleep");
-    sleep_until(wake_time, "sleep");
+    sleep_until(wake_time, sleep_reason);
     irq_restore(flags);
 }
 
@@ -793,27 +832,41 @@ int process_wait(unsigned int id, process_end_t *end, int block) {
 
 int task_is_foreground(void) {
     // It can come back to us at any moment, when a program that we lent it to
-    // ends. But nobody else can take it away.
-    return *(volatile unsigned int *)&keyboard.owner == get_current_task()->id;
+    // ends. Only others in our job can lend it to someone else.
+    return *(volatile unsigned int *)&keyboard.owner == get_current_task()->job;
 }
 
-// A core that had a fault in the kernel never lets go of its task. The caller
-// holds scheduler_lock.
-static int foreground_core_crashed(void) {
-    task_t *task = find_unburied(keyboard.owner);
-    return task && task->cpu >= 0 && !smp_get_core_info(task->cpu)->online;
+// A core that had a fault in the kernel never lets go of its task. Find a task in the
+// foreground job that this has happened to. The caller holds scheduler_lock.
+static task_t *find_crashed(void) {
+    for (int i = 1; i < MAX_TASKS; i++) {
+        task_t *task = &task_pool[i];
+        if (task->job == keyboard.owner && task->cpu >= 0 &&
+            !smp_get_core_info(task->cpu)->online)
+            return task;
+    }
+    return 0;
 }
 
-void process_wait_foreground(void) {
+process_end_t process_wait_foreground(void) {
     while (1) {
         unsigned long flags = sched_lock("process_wait_foreground");
-        if (keyboard.owner == 0 || foreground_core_crashed()) {
-            int interrupted = keyboard.interrupted;
-            keyboard.owner = 0;
+        task_t *task;
+        while (keyboard.owner != 0 && (task = find_crashed())) {
+            // This process will never end, so the shell that waits for it would
+            // never go on. Tell it that it has. Its memory can't be freed: that
+            // core still uses it.
+            task->end = (process_end_t){ END_FAULT, 0 };
+            tell_parent(task);
+            return_keyboard(task);
+            task->job = NO_JOB;
+            task->lender = 0;
+        }
+        if (keyboard.owner == 0) {
+            process_end_t end = keyboard.end;
             keyboard.waiter = 0;
             spin_unlock_irqrestore(&scheduler_lock, flags);
-            if (interrupted) uart_puts("^C\n");
-            return;
+            return end;
         }
         // return_keyboard() ends this sleep early. The time limit is for the two
         // things that don't wake us: a crash, and a full keyboard buffer.
@@ -828,8 +881,8 @@ void process_catch_ctrl_c(int on) {
     get_current_task()->catches_ctrl_c = on;
 }
 
-// Stop the process that has the keyboard, and the ones that lent it, up to the
-// shell or a process that asked to survive this.
+// Stop the job that has the keyboard, and the ones that lent it, up to a process that
+// asked to survive this. The shell does.
 //
 // One of them may be what this interrupt interrupted. Then schedule_irq(), at
 // the end of the interrupt, leaves it.
@@ -840,24 +893,33 @@ int foreground_kill(int always, msgq_t *typed) {
     // Decide and act without letting go of the lock. The keyboard could go back to
     // a shell in between, which would then be killed instead of its program.
     spin_lock(&scheduler_lock);
-    unsigned int id = keyboard.owner;
-    task_t *owner = find_unburied(id);
-    if (id == 0 || (!always && owner && owner->catches_ctrl_c)) {
+    unsigned int job = keyboard.owner;
+    int catches = 0;
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (task_pool[i].job == job && task_pool[i].state != TASK_DEAD)
+            catches |= task_pool[i].catches_ctrl_c;
+    if (job == 0 || (catches && !always)) {
         spin_unlock(&scheduler_lock);
         return 0;
     }
     typed->count = 0;       // That was for the program, not for who comes next
-    while (id != 0) {
-        // It can be dead already, if it was just ending by itself
-        task_t *task = find_unburied(id);
-        if (!task || (count > 0 && task->survives_ctrl_c)) break;
-        id = task->lender;          // Before bury() changes it
-        remains[count] = (remains_t){ 0, 0 };
-        if (task->state != TASK_DEAD)
-            kill_locked(task, END_CTRL_C, &remains[count]);
-        count++;
+    while (1) {
+        unsigned int lender = 0;
+        for (int i = 1; i < MAX_TASKS; i++) {
+            task_t *task = &task_pool[i];
+            // It can be dead already, if it was just ending by itself
+            if (task->job != job || (task->state == TASK_DEAD && task->cpu < 0)) continue;
+            lender = task->lender;      // The same for the whole job
+            if (task->state == TASK_DEAD) continue;
+            remains[count] = (remains_t){ 0, 0 };
+            kill_locked(task, END_CTRL_C, &remains[count++]);
+        }
+        // Killing the last one can have given the keyboard back to the lender, but
+        // the lender itself is still there
+        task_t *task = lender ? find_unburied(lender) : 0;
+        if (!task || task->survives_ctrl_c) break;
+        job = task->job;
     }
-    if (id == 0) keyboard.interrupted = 1;
     spin_unlock(&scheduler_lock);
 
     for (int i = 0; i < count; i++)

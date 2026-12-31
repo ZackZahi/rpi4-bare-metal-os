@@ -10,7 +10,7 @@ int main(int argc, char *argv[]) {
 
     long count = list_dir(path, entries, MAX_ENTRIES);
     if (count < 0) {
-        printf("ls: %s is not a folder\n", path);
+        print_error("ls: %s is not a folder\n", path);
         return 1;
     }
     for (long i = 0; i < count && i < MAX_ENTRIES; i++) {
@@ -19,6 +19,8 @@ int main(int argc, char *argv[]) {
         else
             printf("  %s  (%u bytes)\n", entries[i].name, (unsigned int)entries[i].size);
     }
+    if (count == 0)
+        printf("(empty)\n");
     if (count > MAX_ENTRIES)
         printf("  and %d more\n", (int)count - MAX_ENTRIES);
     return 0;

@@ -10,12 +10,12 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Virtual memory (MMU)** — identity-mapped page tables, D-cache + I-cache enabled
 * ✅ **Processes with private memory** — each has its own page tables, and one that uses an address it doesn't have is stopped on its own
 * ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
-* ✅ **Arguments, keyboard and files for programs** — `run` passes arguments, waits for the program, and Ctrl+C stops it
-* ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. Enough for a small shell in user mode (`run mini`)
+* ✅ **Arguments, keyboard and files for programs** — the shell passes arguments, waits for the program, and Ctrl+C stops it
+* ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. The shell is one of them
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
-* ✅ **Interactive shell** — command history, tab completion, line editing
+* ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
 * ✅ **ARM Generic Timer** — 100ms tick, SMP-safe
@@ -39,7 +39,8 @@ rpi4-bare-metal-os/
 │   ├── vectors.S           - Exception vectors (IRQ trapframe save/restore)
 │   ├── context.S           - Context switch (trapframe-based)
 │   ├── smp_entry.S         - Secondary core trampoline (EL2→EL1, MMU, stack)
-│   ├── kernel.c            - Kernel main, IRQ handler, shell + commands
+│   ├── kernel.c            - Kernel main, IRQ handler, starts the shell
+│   ├── monitor.c           - Small console in the kernel, to test its parts
 │   └── drivers/
 │       ├── uart.c          - UART driver (input/output)
 │       ├── console.c       - Line input for programs
@@ -53,18 +54,23 @@ rpi4-bare-metal-os/
 │       ├── elf.c           - Loads ELF programs into a process's memory
 │       ├── syscall.c       - System calls and faults from user mode
 │       ├── fs.c            - In-memory filesystem (ramfs)
+│       ├── pipe.c          - Pipes between programs
 │       ├── tar.c           - Fills the filesystem from programs.tar at boot
 │       └── smp.c           - Multi-core support (spinlocks, core wake)
 ├── user/                   - Programs that run in user mode
 │   ├── start.S             - First code of every program: calls main(), then exit
 │   ├── user.h, lib.c       - System calls, printf and other helpers
 │   ├── user.ld             - Linker script for programs
-│   ├── echo.c, cat.c, copy.c, note.c, keys.c, ls.c, rm.c, mkdir.c, ps.c, kill.c
-│   ├── repeat.c, together.c, mini.c - Start other programs
-│   └── hello.c, private.c, fault.c, snoop.c, spin.c
+│   ├── sh.c                - The shell
+│   ├── ls.c, cat.c, write.c, note.c, copy.c, touch.c, rm.c, mkdir.c, rmdir.c
+│   ├── grep.c, head.c, wc.c, more.c - For the output of other programs
+│   ├── info.c, time.c, mem.c, cpus.c, top.c - Show what the system is doing
+│   ├── repeat.c, together.c, burn.c - Start other programs
+│   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c
 ├── include/
 │   ├── uart.h
 │   ├── console.h
+│   ├── monitor.h
 │   ├── timer.h
 │   ├── gic.h
 │   ├── task.h
@@ -75,6 +81,7 @@ rpi4-bare-metal-os/
 │   ├── syscall.h
 │   ├── elf.h
 │   ├── fs.h
+│   ├── pipe.h
 │   ├── tar.h
 │   └── smp.h
 ├── build/                  - Build artifacts
@@ -115,9 +122,10 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  18 files
+  30 files
 
-Ready! Type 'help' for commands.
+Ready!
+Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
 
 rpi4:/> _
 ```
@@ -126,94 +134,122 @@ Press `Ctrl+A` then `X` to exit QEMU.
 
 ## Shell Commands
 
-The prompt shows the current directory (`rpi4:/path>`).
+The shell is a program itself, `/bin/sh`. The prompt shows the current folder (`rpi4:/path>`). Any other program runs when you type its name: `NAME` is the file `/bin/NAME`, and a name with a `/`, such as `./hello`, is the path of a file.
 
-### System
+### Combining Commands
+
+| Example | What it does |
+|---------|--------------|
+| `ps \| grep spin` | The second program reads what the first one prints. Up to 8 commands |
+| `ls > list.txt` | Print to a file instead of the screen. `>>` adds to the end of it |
+| `ls nowhere 2> errors.txt` | The same for error messages |
+| `wc < list.txt` | Read a file instead of the keyboard |
+| `burn &` | Don't wait for the program. It can't read the keyboard then |
+| `mkdir docs ; ls` | One after the other |
+| `grep x a.txt && echo yes \|\| echo no` | `&&` goes on if the command went well, `\|\|` if it didn't |
+| `rm docs/*.txt` | All names that match. `*` is any text, `?` is one character |
+| `echo "two  words" '$?'` | Quotes keep words together. In double quotes, `$` still works |
+| `echo $?` | How the last command ended. 0 is good |
+
+### Scripts
+
+A script is a file with commands. `#` starts a comment. `$1` to `$9` are its arguments, and `$#` is how many there are. Run it with `sh FILE ARGUMENTS`, or by its name if its first line is `#!/bin/sh`:
+
+```
+rpi4:/> write count
+Type the text, and Ctrl+D on an empty line to finish.
+> #!/bin/sh
+> # How many files are in a folder?
+> ls $1 | wc
+>
+Wrote 55 bytes to count
+rpi4:/> ./count /bin
+30 lines, 90 words, 666 bytes
+```
+
+There are no variables, `if` or loops yet.
+
+### Part of the Shell
 
 | Command | Description |
 |---------|-------------|
 | `help` | Show all commands |
-| `info` | System info (CPU, cores, memory) |
-| `time` | Show uptime |
-| `clear` | Clear screen |
-| `cpus` | Per-core status, tick counts and current task |
-| `mmu` | MMU/cache register dump |
-| `mem` | Memory statistics |
-| `history` | Command history |
-
-### Tasks
-
-| Command | Description |
-|---------|-------------|
+| `cd [FOLDER]` | Go to a folder, or to `/` |
+| `pwd` | Show the current folder |
+| `history` | Show the last 16 commands |
+| `clear` | Clear the screen |
 | `ps` | List all tasks |
-| `spawn` | Launch demo tasks (counter + spinner) |
-| `burn` | Launch 3 CPU-heavy tasks that run in parallel |
-| `sleep MS` | Sleep, then show how long it really took |
-| `mutex` | 3 tasks add to one shared total, protected by a mutex |
-| `mutex off` | The same without the mutex, so updates get lost |
-| `queue` | One task sends messages to another |
-| `run` | List the programs in `/bin` |
-| `run NAME [ARGS]` | Run a program from `/bin` and wait until it ends |
-| `run PATH [ARGS]` | Run the program in any file, such as `./hello` or `/docs/hello` |
-| `run NAME [ARGS] &` | The same, without waiting. It can't read the keyboard then |
-| `procs` | 2 processes use the same address without a clash |
-| `fault` | A process uses memory it doesn't have and is stopped |
-| `kill ID` | Terminate a task by ID |
-| `top` | Live task monitor (any key to exit) |
-| `memtest` | Launch memory stress test |
+| `kill IDS` | End tasks |
+| `wait` | Wait for all programs that run in the background |
+| `run` | List the programs in `/bin`. `run NAME` is the same as `NAME` |
+| `exit` | Leave the shell. From the first one, that leads to the kernel's own console |
 
-### Programs
+### Files and Folders
 
 | Program | Description |
 |---------|-------------|
-| `run echo WORDS` | Print its arguments. Double quotes keep words together: `"two  words"` |
-| `run cat FILES` | Print files, or without arguments, what you type (Ctrl+D ends it) |
-| `run copy FROM TO` | Copy a file |
-| `run note FILE` | Add lines that you type to the end of a file |
-| `run ls [FOLDER]` | List what is in a folder |
-| `run rm PATHS` | Delete files and empty folders |
-| `run mkdir PATHS` | Create folders |
-| `run ps` | List all tasks |
-| `run kill IDS` | End tasks |
-| `run mini` | A very small shell in user mode, with `cd` and `exit` |
-| `run repeat N NAME [ARGS]` | Run a program N times, until it fails |
-| `run together NAMES` | Run programs at the same time, and tell how each one ended |
-| `run keys` | Show the code of each key you press |
-| `run hello` | Count down in user mode |
-| `run private` | Show that two processes can use the same address |
-| `run fault`, `run snoop` | Break the rules, and get stopped |
-| `run spin` | Loop forever, until Ctrl+C or `kill` |
+| `ls [FOLDER]` | List what is in a folder |
+| `cat FILES` | Show files, or without arguments, its input (Ctrl+D ends what you type) |
+| `more FILE` | Show a file one screen at a time. Also `help \| more` |
+| `grep TEXT [FILES]` | Show the lines that contain a text |
+| `head [LINES [FILE]]` | Show the first lines, 10 if you don't say how many |
+| `wc [FILES]` | Count lines, words and bytes |
+| `write FILE` | Replace a file with what you type (Ctrl+D ends it), or with its input |
+| `note FILE` | Add lines that you type, or its input, to the end of a file |
+| `copy FROM TO` | Copy a file |
+| `touch FILES` | Create empty files |
+| `rm PATHS` | Delete files and empty folders |
+| `mkdir FOLDERS`, `rmdir FOLDERS` | Create folders, or delete empty ones |
 
-### Filesystem
+### System
+
+| Program | Description |
+|---------|-------------|
+| `info` | CPU, cores, memory |
+| `time` | How long the system has been on |
+| `mem` | Memory statistics |
+| `cpus` | What each core is doing |
+| `top` | Live list of tasks (any key to stop) |
+| `sh` | Another shell inside this one, until `exit` |
+
+### To Try
+
+| Program | Description |
+|---------|-------------|
+| `burn` | 3 programs calculate at the same time |
+| `sleep MS` | Sleep, then show how long it really took |
+| `echo WORDS` | Print its arguments |
+| `keys` | Show the code of each key you press |
+| `hello` | Count down |
+| `spin` | Loop forever, until Ctrl+C or `kill` |
+| `repeat N NAME [ARGS]` | Run a program N times, until it fails |
+| `together NAMES` | Run programs at the same time, and tell how each one ended |
+| `together private private` | Show that two processes can use the same address |
+| `fault`, `snoop` | Break the rules, and get stopped |
+
+### The Kernel's Own Console
+
+`exit` in the first shell leads here, and `exit` here goes back. You also get here if the shell can't run, for example without `programs.tar`. It is for tests of the kernel's parts, which a program can't do.
 
 | Command | Description |
 |---------|-------------|
-| `ls [path]` | List directory contents |
-| `cd [path]` | Change directory |
-| `pwd` | Print working directory |
-| `mkdir PATH` | Create directory |
-| `rmdir PATH` | Remove empty directory |
-| `touch PATH` | Create empty file |
-| `cat PATH` | Show file contents |
-| `write PATH` | Write text interactively (Ctrl+D to finish) |
-| `rm PATH` | Remove file |
-
-### Memory
-
-| Command | Description |
-|---------|-------------|
-| `alloc N` | Allocate N bytes from heap |
-| `pgalloc` | Allocate a 4KB page |
-| `pgfree ADDR` | Free page at hex address |
+| `spawn` | 2 tasks that sleep and print (counter + spinner) |
+| `mutex` | 3 tasks add to one shared total, protected by a mutex |
+| `mutex off` | The same without the mutex, so updates get lost |
+| `queue` | One task sends messages to another |
+| `memtest` | Test kernel memory |
+| `alloc N`, `pgalloc`, `pgfree ADDR` | Allocate N bytes, or allocate or free a 4KB page |
+| `mmu` | MMU/cache register dump |
+| `ps`, `kill ID` | List tasks, or end one |
 
 ### Shell Features
 
 * **Up/Down arrows** — browse command history (16 entries)
-* **Tab** — auto-complete commands
+* **Left/Right, Home, End, Delete** — edit in the middle of the line. Ctrl+A and Ctrl+E are Home and End too, but QEMU keeps the first Ctrl+A for itself, so press it twice there
+* **Tab** — complete commands, and names of files and folders
 * **Ctrl+C** — cancel input, or stop the program that is running
-* **Ctrl+\\** — stop the program that is running, even if it catches Ctrl+C
+* **Ctrl+\\** — stop the program that is running, even if it catches Ctrl+C. At the prompt, that is the shell, and the kernel starts a new one
 * **Ctrl+U** — clear line
-* **Ctrl+A** — jump to start of line
 * **Ctrl+L** — clear screen
 
 ### Example Session
@@ -224,38 +260,36 @@ Raspberry Pi 4 Bare Metal OS
 CPU: ARM Cortex-A72 (ARMv8-A) x 4 cores
 Timer: 62500000 Hz
 Scheduler: preemptive round-robin on all cores (100ms quantum)
-Max tasks: 8
-Memory: 62 MB free / 64 MB total
+Max tasks: 16
+Memory: 63 MB free / 64 MB total
 
 rpi4:/> burn
-Spawning 3 CPU-heavy tasks (see 'cpus' and 'ps')...
+Started 3 tasks in the background (see cpus and top)
 
 rpi4:/> cpus
 CORE  STATUS   TICKS     SWITCHES  TASK
-----  ------   -----     --------  ----
-  0    online   15        1         burn
-  1    online   15        1         shell  <-- you
-  2    online   15        1         burn
-  3    online   15        1         burn
+0     online   36        33        cpus
+1     online   36        22        burn
+2     online   36        35        burn
+3     online   36        29        burn
 
 rpi4:/> mkdir docs
 rpi4:/> cd docs
 rpi4:/docs> write hello.txt
-Enter text (Ctrl+D on empty line to finish):
+Type the text, and Ctrl+D on an empty line to finish.
 > Hello from bare metal!
 >
 Wrote 23 bytes to hello.txt
 rpi4:/docs> cat hello.txt
 Hello from bare metal!
 
-rpi4:/docs> spawn
-Spawning 'counter' and 'spinner'...
+rpi4:/docs> sleep 60000 &
+Started sleep as task 14
 rpi4:/docs> ps
-ID  NAME            STATE       CORE  WAITING FOR
---  ----            -----       ----  -----------
-0   shell           RUNNING     0 <-- current
-1   counter         BLOCKED     -     sleep
-2   spinner         BLOCKED     -     sleep
+ID    PARENT  NAME            STATE    CORE  WAITING FOR
+0     0       kernel          waiting  -     program
+1     0       sh              running  0
+14    1       sleep           waiting  -     sleep, 57210 ms left
 ```
 
 ## How It Works
@@ -286,25 +320,30 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
-* **Ctrl+C** — while the shell waits for a program, the interrupt handler kills that program itself, so it works even if the program never reads a key
-* **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the shell. Until then the shell is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
+* **Ctrl+C** — while a program has the keyboard, the interrupt handler kills it directly, so it works even if the program never reads a key
+* **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the program that waits for one. Until then it is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
 * **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 
 ### Processes and User Mode
 
-A process is a task that runs a program in user mode (EL0), with its own page tables. Start one with `run NAME`, or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
+A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x2`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill` and `catch_ctrl_c`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe` and `fd_kind`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
-* **Foreground** — the process that the shell waits for has the keyboard. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys
+* **Foreground** — one process at a time has the keyboard: the shell at its prompt, or the program that it waits for. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys, and `try_key()` doesn't wait for one
 * **Starting programs** — `spawn()` starts one and returns its ID, and `wait()` sleeps until it has ended and tells how: its exit code, a fault, `kill` or Ctrl+C. A process can have 16 programs that it hasn't waited for. They go on if it ends first
 * **Lending the keyboard** — with `SPAWN_KEYBOARD`, the new program gets the keyboard until it ends. Ctrl+C then stops both, unless the one that lent it used `SPAWN_SURVIVE`, which is meant for shells
 * **Catching Ctrl+C** — after `catch_ctrl_c(1)`, Ctrl+C no longer stops the process while it has the keyboard itself. `read_key()` returns it as key 3, and `read(0, ...)` drops what was typed and returns an empty line. This is for a shell at its prompt. Ctrl+\\ still stops it, in case it hangs
-* **Tasks** — `list_tasks()` fills an array with all tasks, and `kill()` ends one. There are no users or permissions: a program can end any task except the kernel's shell
+* **Input and output** — a program reads its input from file 0, and writes to files 1 (output) and 2 (errors). Those are the serial port, unless whoever started it chose others with `spawn_with()`. A program gives them on to those that it starts, and they share the position in the file
+* **Pipes** — `make_pipe()` gives two file numbers: what is written to one can be read from the other. It holds 3900 bytes. Writing waits while it is full, and reading while it is empty. Reading ends when nobody has the writing end open any more. If nobody reads, writing fails, and `printf()` then ends the program
+* **Jobs** — programs that are connected share the keyboard (`SPAWN_JOIN`), so Ctrl+C stops all of them. The shell gets it back when the last one has ended
+* **The shell** — the kernel's own task starts `/bin/sh`, lends it the keyboard and waits until it ends. If the shell ended by itself without an error, it opens the kernel's console, and after anything else it starts the shell again
+* **System information** — `system_info()` fills in the uptime, the memory in use and what each core has done
+* **Tasks** — `list_tasks()` fills an array with all tasks, and `kill()` ends one. There are no users or permissions: a program can end any task except the kernel's own
 * **Folders** — `list_dir()` fills an array with what is in a folder, `make_dir()` creates one, and `remove()` deletes a file or an empty folder
 * **Current folder** — each process has its own, where relative paths start. It gets that of whoever started it, and `change_dir()` changes it for that process only. A folder can be deleted while a process is in it. Then nothing can be created there, and `get_dir()` fails
-* **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 8 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open.
+* **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 16 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open.
 * **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
 * **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
@@ -315,7 +354,7 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 
 The filesystem is in RAM and starts empty. `make` puts the programs in `programs.tar`, which QEMU (or the Pi's firmware) loads at `0x08000000`, next to the kernel. At boot, `tar.c` copies its files into the filesystem.
 
-`run NAME` then reads `/bin/NAME`, an ELF file as the linker wrote it. `elf.c` checks it, gives the process memory for each segment in the file with the right permissions, and copies the segments there:
+To run `NAME`, the kernel reads `/bin/NAME`, an ELF file as the linker wrote it. `elf.c` checks it, gives the process memory for each segment in the file with the right permissions, and copies the segments there:
 
 * **Code** — can be read and run
 * **Constants** — can only be read
@@ -326,7 +365,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 ### Adding a Program
 
 1. Write `user/NAME.c` with a `main()`, with or without `argc` and `argv`. It can use what is in `user/user.h`
-2. `make run`, then `run NAME`
+2. `make run`, then type `NAME` in the shell
 
 ### Memory Layout
 
@@ -357,9 +396,9 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * **Execution Level**: EL1 for the kernel (drops from EL2 at boot), EL0 for programs
 * **UART**: PL011, 115200 baud, 8N1
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
-* **Scheduler**: Preemptive round-robin, 100ms quantum, max 8 tasks
+* **Scheduler**: Preemptive round-robin, 100ms quantum, max 16 tasks
 * **Memory**: 64MB managed, 4KB pages, 256KB kmalloc heap
-* **Filesystem**: In-memory ramfs, 64 nodes, 1MB max file size
+* **Filesystem**: In-memory ramfs, 128 nodes, 1MB max file size
 
 ## Debugging
 

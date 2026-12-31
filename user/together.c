@@ -6,7 +6,7 @@
 
 int main(int argc, char *argv[]) {
     if (argc < 2 || argc > MAX_PROGRAMS + 1) {
-        printf("Usage: run together PROGRAM PROGRAM ...\n");
+        print_error("Usage: together PROGRAM PROGRAM ...\n");
         return 1;
     }
 
@@ -15,7 +15,7 @@ int main(int argc, char *argv[]) {
         char *command[] = { argv[i], 0 };
         ids[i] = spawn_named(command, 0);       // They run in the background
         if (ids[i] < 0)
-            printf("together: can't start %s\n", argv[i]);
+            print_error("together: can't start %s\n", argv[i]);
     }
 
     int id;

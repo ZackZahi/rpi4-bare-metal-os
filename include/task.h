@@ -5,7 +5,7 @@
 
 #include "syscall.h"
 
-#define MAX_TASKS 8
+#define MAX_TASKS 16
 #define MAX_CHILDREN 16     // Programs that a process has started and not waited for yet
 
 typedef enum {
@@ -29,7 +29,8 @@ typedef struct {
 typedef struct {
     unsigned int id;            // 0 = this entry is free
     unsigned long ended;        // 0 = still running. A lower number ended earlier.
-    int has_keyboard;           // It, or a program it lent it to, has our keyboard
+    int has_keyboard;           // It, or a program in its job or that it lent it to,
+                                // has our keyboard
     process_end_t end;
 } child_t;
 
@@ -51,11 +52,13 @@ typedef struct task {
     struct fs_files *files;     // Its open files and current folder if it is a process, or 0
 
     // Only for processes. Others are named by ID, because a slot can be reused.
-    unsigned int parent;        // Process that started it, or 0 if the shell did
+    unsigned int parent;        // Process that started it, or 0 if the kernel did
     child_t children[MAX_CHILDREN];
     task_queue_t child_queue;   // It is in here itself while it waits for a child
     process_end_t end;          // How it ended
-    unsigned int lender;        // Who gets the keyboard back from it. 0 is the shell.
+    unsigned int job;           // Programs that share the keyboard have the same number:
+                                // the ID of the first one. A process alone has its own.
+    unsigned int lender;        // Who gets the keyboard back from its job. 0 is the kernel.
     int survives_ctrl_c;        // While it has lent out the keyboard
     int catches_ctrl_c;         // While it has the keyboard itself
 } task_t;
@@ -70,14 +73,15 @@ void task_create(void (*entry_point)(void), const char *name);
 // the process ends, so the file can change or go away in the meantime.
 // argc, argv: the arguments for its main(), in kernel memory. The first one is
 //   the program's name.
-// flags: SPAWN_... from syscall.h. If the shell uses SPAWN_KEYBOARD, it must then
-//   call process_wait_foreground().
+// flags: SPAWN_... from syscall.h. If the kernel's own task uses SPAWN_KEYBOARD, it
+//   must then call process_wait_foreground().
+// fds: which files it gets, as for fs_files_create().
 // Returns the task's ID, or -1 on failure, and then *error says why.
 //
 // A caller that can be killed must hold a mutex, or what is allocated here would
 // be lost: with a mutex locked, a task only dies once it unlocks it.
 int process_create(const char *path, int argc, const char *const argv[], int flags,
-                   const char **error);
+                   const int *fds, const char **error);
 
 #define PROCESS_ARGS_MAX 4096   // Bytes for the arguments, with 8 for each pointer
 
@@ -91,17 +95,19 @@ void process_exit(int reason, int code);
 
 int process_has_parent(void);   // Will another process hear how this one ends?
 
-// For the shell: sleep until it has the keyboard back
-void process_wait_foreground(void);
+// For the kernel's own task, after it started a process with SPAWN_KEYBOARD: sleep
+// until it has the keyboard back. Returns how that process ended.
+process_end_t process_wait_foreground(void);
 
-int task_is_foreground(void);           // Does the current process have the keyboard?
+int task_is_foreground(void);           // Does the current process have the keyboard, maybe
+                                        // together with others in its job?
 
 // For the catch_ctrl_c system call: does the current process get Ctrl+C as a key?
 void process_catch_ctrl_c(int on);
 
 // For the UART's interrupt handler, when Ctrl+C or Ctrl+\ arrives. Stops the
-// program that has the keyboard and empties the queue of typed keys. Returns 0 if
-// it did nothing, because that key is for whoever has the keyboard: the shell,
+// programs that have the keyboard and empties the queue of typed keys. Returns 0 if
+// it did nothing, because that key is for whoever has the keyboard: the kernel,
 // or a process that catches Ctrl+C.
 // always: also stop a process that catches Ctrl+C
 int foreground_kill(int always, struct msgq *typed);

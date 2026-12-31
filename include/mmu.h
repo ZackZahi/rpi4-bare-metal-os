@@ -69,7 +69,7 @@ int mmu_is_enabled(void);
 // running with its MMU and caches off can see it
 void cache_clean_range(const volatile void *addr, unsigned long size);
 
-// Print MMU configuration (for shell 'mmu' command)
+// Print MMU configuration (for the monitor's 'mmu' command)
 void mmu_dump_config(void);
 
 #endif // MMU_H

@@ -1,6 +1,6 @@
 // console.h - The keyboard, as programs see it
 //
-// Only the foreground process can read it (see task.h), so there is no lock.
+// Only a process in the foreground can read it (see task.h).
 
 #ifndef CONSOLE_H
 #define CONSOLE_H

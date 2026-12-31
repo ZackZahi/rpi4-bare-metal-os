@@ -2,13 +2,31 @@
 
 #include "user.h"
 
+int output_fd = FD_OUTPUT;
+int error_fd = FD_ERRORS;
+
 typedef struct {
+    int fd;
     char text[128];
     unsigned int used;
+    unsigned long total;        // Characters since the start, for columns
 } line_t;
 
+static void output(int fd, const char *text, unsigned long size) {
+    if (write_all(fd, text, size) == 0 || fd != FD_OUTPUT) return;
+    if (fd_kind(fd) == KIND_FILE) {
+        static const char message[] = "Can't write the output: the file or the memory is full\n";
+        write_all(FD_ERRORS, message, sizeof(message) - 1);
+    }
+    exit(1);
+}
+
+void print_text(const char *text, unsigned long size) {
+    output(output_fd, text, size);
+}
+
 static void flush(line_t *line) {
-    write(1, line->text, line->used);
+    output(line->fd, line->text, line->used);
     line->used = 0;
 }
 
@@ -16,6 +34,7 @@ static void put(line_t *line, char c) {
     if (line->used == sizeof(line->text))
         flush(line);
     line->text[line->used++] = c;
+    line->total++;
 }
 
 static void put_number(line_t *line, unsigned long value, unsigned int base) {
@@ -29,11 +48,11 @@ static void put_number(line_t *line, unsigned long value, unsigned int base) {
         put(line, digits[--n]);
 }
 
-void printf(const char *format, ...) {
+static void print(int fd, const char *format, __builtin_va_list args) {
     line_t line;
+    line.fd = fd;
     line.used = 0;
-    __builtin_va_list args;
-    __builtin_va_start(args, format);
+    line.total = 0;
 
     for (; *format; format++) {
         if (*format != '%') {
@@ -41,6 +60,12 @@ void printf(const char *format, ...) {
             continue;
         }
         format++;
+        unsigned int width = 0;
+        if (*format == '-')
+            for (format++; *format >= '0' && *format <= '9'; format++)
+                width = width * 10 + (*format - '0');
+        unsigned long end = line.total + width;
+
         if (*format == 's') {
             for (const char *s = __builtin_va_arg(args, const char *); *s; s++)
                 put(&line, *s);
@@ -50,6 +75,9 @@ void printf(const char *format, ...) {
             put_number(&line, value < 0 ? -value : value, 10);
         } else if (*format == 'u') {
             put_number(&line, __builtin_va_arg(args, unsigned int), 10);
+        } else if (*format == 'l' && format[1] == 'u') {
+            format++;
+            put_number(&line, __builtin_va_arg(args, unsigned long), 10);
         } else if (*format == 'p') {
             put(&line, '0');
             put(&line, 'x');
@@ -59,10 +87,24 @@ void printf(const char *format, ...) {
         } else {
             break;      // Not supported, or a % at the end
         }
+        while (line.total < end) put(&line, ' ');
     }
 
-    __builtin_va_end(args);
     flush(&line);
+}
+
+void printf(const char *format, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+    print(output_fd, format, args);
+    __builtin_va_end(args);
+}
+
+void print_error(const char *format, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+    print(error_fd, format, args);
+    __builtin_va_end(args);
 }
 
 unsigned long str_len(const char *s) {
@@ -81,12 +123,30 @@ int write_all(int fd, const char *data, unsigned long size) {
     return 0;
 }
 
-int read_line(char *buf, int size) {
-    long n = read(FD_KEYBOARD, buf, size - 1);
-    if (n <= 0) return -1;
-    if (buf[n - 1] == '\n') n--;
-    buf[n] = '\0';
-    return n;
+int read_line(reader_t *reader, char *buf, int size) {
+    int length = 0;
+    while (length < size - 1) {
+        if (reader->next == reader->used) {
+            long n = read(reader->fd, reader->data, sizeof(reader->data));
+            reader->next = 0;
+            reader->used = n > 0 ? n : 0;
+            if (n <= 0) {
+                if (length == 0) return -1;
+                break;          // The last line had no '\n'
+            }
+        }
+        char c = reader->data[reader->next++];
+        if (c == '\n') {
+            buf[length] = '\0';
+            return length;
+        }
+        buf[length++] = c;
+    }
+    // A line that fits exactly shouldn't be followed by an empty one
+    if (length == size - 1 && reader->next < reader->used && reader->data[reader->next] == '\n')
+        reader->next++;
+    buf[length] = '\0';
+    return length;
 }
 
 int parse_number(const char *s) {
@@ -103,17 +163,34 @@ int str_equal(const char *a, const char *b) {
     return *a == *b;
 }
 
-int spawn_named(char *const argv[], int flags) {
-    const char *name = argv[0];
-    for (const char *p = name; *p; p++)
-        if (*p == '/') return spawn(name, argv, flags);
+int str_contains(const char *text, const char *part) {
+    for (; ; text++) {
+        int i = 0;
+        while (part[i] && text[i] == part[i]) i++;
+        if (part[i] == '\0') return 1;
+        if (*text == '\0') return 0;
+    }
+}
 
-    char path[128] = "/bin/";
-    unsigned long length = str_len(name);
-    if (length > sizeof(path) - 6) return -1;
-    for (unsigned long i = 0; i <= length; i++)
-        path[5 + i] = name[i];
-    return spawn(path, argv, flags);
+const char *program_path(const char *name, char *buf) {
+    static const char folder[] = "/bin/";
+    unsigned long n = 0;
+    int has_slash = 0;
+    for (const char *p = name; *p; p++)
+        if (*p == '/') has_slash = 1;
+    if (!has_slash)
+        for (; folder[n]; n++) buf[n] = folder[n];
+    for (; *name; name++) {
+        if (n == DIR_PATH_MAX - 1) return 0;
+        buf[n++] = *name;
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+int spawn_named(char *const argv[], int flags) {
+    char path[DIR_PATH_MAX];
+    return program_path(argv[0], path) ? spawn(path, argv, flags) : -1;
 }
 
 const char *end_text(const process_end_t *end, char *buf) {
@@ -122,6 +199,7 @@ const char *end_text(const process_end_t *end, char *buf) {
                        end->reason == END_CTRL_C ? "was stopped with Ctrl+C" : "was killed";
     line_t line;
     line.used = 0;
+    line.total = 0;
     while (*text)
         put(&line, *text++);
     if (end->reason == END_EXIT) {
@@ -133,4 +211,26 @@ const char *end_text(const process_end_t *end, char *buf) {
         buf[i] = line.text[i];
     buf[line.used] = '\0';
     return buf;
+}
+
+int print_tasks(void) {
+    task_info_t tasks[32];
+    int max = sizeof(tasks) / sizeof(tasks[0]);
+    int count = list_tasks(tasks, max);
+
+    printf("ID    PARENT  NAME            STATE    CORE  WAITING FOR\n");
+    for (int i = 0; i < count && i < max; i++) {
+        task_info_t *task = &tasks[i];
+        const char *state = task->state == STATE_READY   ? "ready" :
+                            task->state == STATE_RUNNING ? "running" : "waiting";
+        char core[2] = { task->core < 0 ? '-' : '0' + task->core, 0 };
+        // One printf for the whole line, so other output can't get in between
+        if (task->sleep_left)
+            printf("%-6u%-8u%-15s %-9s%-6s%s, %lu ms left\n", task->id, task->parent,
+                   task->name, state, core, task->waiting_for, task->sleep_left);
+        else
+            printf("%-6u%-8u%-15s %-9s%-6s%s\n", task->id, task->parent,
+                   task->name, state, core, task->waiting_for);
+    }
+    return count;
 }

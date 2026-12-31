@@ -17,6 +17,11 @@
 #include "console.h"
 #include "memory.h"
 #include "sync.h"
+#include "timer.h"
+#include "smp.h"
+#include "pipe.h"
+
+_Static_assert(SYSTEM_CORES == NUM_CORES, "programs need to see every core");
 
 void user_mode_init_core(void) {
     // These have no guaranteed value at power-on. Zero means that user mode may
@@ -73,11 +78,16 @@ static long copy_text(char *dst, unsigned long user_text, unsigned long max) {
     return -1;
 }
 
-// The file that a program means by fd, or 0 if it has none with that number
+// The file that a program means by fd. 0 if it has none with that number, or if that
+// is the serial port.
 static fs_file_t *get_file(unsigned long fd) {
-    if (fd < FD_FILES || fd - FD_FILES >= FS_MAX_OPEN) return 0;
-    fs_file_t *file = &get_current_task()->files->file[fd - FD_FILES];
-    return file->node ? file : 0;
+    return fd < FS_MAX_FDS ? get_current_task()->files->file[fd] : 0;
+}
+
+static long sys_kind(unsigned long fd) {
+    fs_file_t *file = get_file(fd);
+    if (!file) return fd < FD_FILES ? KIND_SERIAL : -1;
+    return file->pipe ? KIND_PIPE : KIND_FILE;
 }
 
 static long sys_open(unsigned long user_path, unsigned long flags) {
@@ -89,40 +99,39 @@ static long sys_open(unsigned long user_path, unsigned long flags) {
     char path[FS_PATH_MAX];
     if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
 
-    fs_files_t *files = get_current_task()->files;
-    for (int i = 0; i < FS_MAX_OPEN; i++)
-        if (!files->file[i].node)
-            return fs_open(&files->file[i], path, flags) == 0 ? FD_FILES + i : -1;
-    return -1;
+    return fs_open(path, flags);
+}
+
+static long sys_pipe(unsigned long user_fds) {
+    // Try the address first, so there is nothing to undo later
+    int fds[2] = { 0, 0 };
+    if (vm_copy_to_user(user_fds, fds, sizeof(fds)) != 0) return -1;
+    if (fs_open_pipe(fds) != 0) return -1;
+    return vm_copy_to_user(user_fds, fds, sizeof(fds));
 }
 
 static long sys_close(unsigned long fd) {
     fs_file_t *file = get_file(fd);
-    if (!file) return -1;
+    if (!file || fd < FD_FILES) return -1;
+    // First, or it would be closed twice if we are killed in between
+    unsigned long flags = irq_save();
+    get_current_task()->files->file[fd] = 0;
     fs_close(file);
+    irq_restore(flags);
     return 0;
 }
 
 static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
-    if (fd == FD_KEYBOARD)
-        return task_is_foreground() ? console_read(buf, size) : -1;
-
     fs_file_t *file = get_file(fd);
+    if (!file && fd == FD_KEYBOARD)
+        return task_is_foreground() ? console_read(buf, size) : -1;
     if (!file || !(file->flags & OPEN_READ)) return -1;
+    if (size == 0) return 0;
+    if (!file->pipe) return fs_read_open(file, buf, size);
 
-    char piece[512];
-    unsigned long done = 0;
-    while (done < size) {
-        unsigned long n = size - done;
-        if (n > sizeof(piece)) n = sizeof(piece);
-        n = fs_read_open(file, piece, n);
-        if (n == 0) break;
-        if (vm_copy_to_user(buf + done, piece, n) != 0)
-            return done ? (long)done : -1;
-        file->offset += n;
-        done += n;
-    }
-    return done;
+    char piece[PIPE_PIECE];
+    long n = pipe_read(file->pipe, piece, size < sizeof(piece) ? size : sizeof(piece));
+    return vm_copy_to_user(buf, piece, n) == 0 ? n : -1;
 }
 
 static void print_piece(const char *piece, unsigned long n) {
@@ -135,16 +144,13 @@ static void print_piece(const char *piece, unsigned long n) {
 }
 
 static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
-    fs_file_t *file = 0;
-    if (fd != FD_OUTPUT && fd != FD_ERRORS) {
-        file = get_file(fd);
-        if (!file || !(file->flags & OPEN_WRITE)) return -1;
-    }
+    fs_file_t *file = get_file(fd);
+    if (file ? !(file->flags & OPEN_WRITE) : fd != FD_OUTPUT && fd != FD_ERRORS) return -1;
 
     // Small pieces for the serial port, because interrupts are off while
     // uart_lock() is held. A piece is printed whole, so a short line can't get
     // mixed with others.
-    char piece[512];
+    char piece[PIPE_PIECE];
     unsigned long max = file ? sizeof(piece) : 128;
     unsigned long done = 0;
     while (done < size) {
@@ -153,7 +159,9 @@ static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
         if (vm_copy_from_user(piece, buf + done, n) != 0)
             return done ? (long)done : -1;
 
-        if (file) {
+        if (file && file->pipe) {
+            if (pipe_write(file->pipe, piece, n) != 0) return done ? (long)done : -1;
+        } else if (file) {
             long written = fs_write_open(file, piece, n);
             if (written < 0) return done ? (long)done : -1;
             n = written;
@@ -194,9 +202,16 @@ static int copy_args(char *buffer, unsigned long user_argv) {
 // it unlocks it. So this one is for that, not to keep others out.
 static mutex_t spawn_mutex = MUTEX_INIT;
 
-static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned long flags) {
-    if (flags & ~(SPAWN_KEYBOARD | SPAWN_SURVIVE)) return -1;
-    if ((flags & SPAWN_SURVIVE) && !(flags & SPAWN_KEYBOARD)) return -1;
+static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned long flags,
+                      unsigned long user_fds) {
+    if (flags & ~(SPAWN_KEYBOARD | SPAWN_SURVIVE | SPAWN_FILES | SPAWN_JOIN)) return -1;
+    if ((flags & (SPAWN_SURVIVE | SPAWN_JOIN)) && !(flags & SPAWN_KEYBOARD)) return -1;
+    int fds[FD_FILES] = { FD_KEYBOARD, FD_OUTPUT, FD_ERRORS };
+    if (flags & SPAWN_FILES) {
+        if (vm_copy_from_user(fds, user_fds, sizeof(fds)) != 0) return -1;
+        for (int i = 0; i < FD_FILES; i++)
+            if (fds[i] < 0 || sys_kind(fds[i]) < 0) return -1;
+    }
     char path[FS_PATH_MAX];
     if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
 
@@ -206,7 +221,7 @@ static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned
     int argc = args ? copy_args(args, user_argv) : -1;
     if (argc > 0) {
         const char *error;      // The program only hears that it failed
-        id = process_create(path, argc, (const char *const *)args, flags, &error);
+        id = process_create(path, argc, (const char *const *)args, flags, fds, &error);
     }
     kfree(args);
     mutex_unlock(&spawn_mutex);
@@ -274,7 +289,33 @@ static long sys_catch_ctrl_c(unsigned long on) {
     return 0;
 }
 
-static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c) {
+static long sys_read_key(unsigned long flags) {
+    if ((flags & ~KEY_NOWAIT) || !task_is_foreground()) return -1;
+    if (!(flags & KEY_NOWAIT)) return uart_getc();
+    int key = uart_getc_nonblock();
+    return key < 0 ? KEY_NONE : key;
+}
+
+static long sys_info(unsigned long user_info) {
+    // Every field gets a value, or the program would see old kernel memory
+    system_info_t info;
+    info.uptime = timer_get_us();
+    info.timer_hz = timer_get_frequency();
+    info.page_size = PAGE_SIZE;
+    info.pages = memory_get_total_pages();
+    info.pages_free = memory_get_free_pages();
+    info.max_tasks = MAX_TASKS;
+    for (int i = 0; i < NUM_CORES; i++) {
+        core_info_t *core = smp_get_core_info(i);
+        info.core[i].online = core->online;
+        info.core[i].ticks = core->ticks;
+        info.core[i].switches = core->tasks_run;
+    }
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
+static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c,
+                       unsigned long d) {
     switch (number) {
         case SYS_EXIT:   sys_exit(a); return 0;     // Never gets to the return
         case SYS_WRITE:  return sys_write(a, b, c);
@@ -284,8 +325,8 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_OPEN:   return sys_open(a, b);
         case SYS_CLOSE:  return sys_close(a);
         case SYS_READ:   return sys_read(a, b, c);
-        case SYS_READKEY: return task_is_foreground() ? uart_getc() : -1;
-        case SYS_SPAWN:  return sys_spawn(a, b, c);
+        case SYS_READKEY: return sys_read_key(a);
+        case SYS_SPAWN:  return sys_spawn(a, b, c, d);
         case SYS_WAIT:   return sys_wait(a, b, c);
         case SYS_LIST:   return sys_list(a, b, c);
         case SYS_REMOVE: return sys_remove(a);
@@ -295,6 +336,9 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_TASKS:  return sys_list_tasks(a, b);
         case SYS_KILL:   return sys_kill(a);
         case SYS_CATCH:  return sys_catch_ctrl_c(a);
+        case SYS_INFO:   return sys_info(a);
+        case SYS_PIPE:   return sys_pipe(a);
+        case SYS_KIND:   return sys_kind(a);
         default:         return -1;
     }
 }
@@ -332,7 +376,7 @@ void user_exception_c(unsigned long *regs) {
     asm volatile("msr daifclr, #2" ::: "memory");
 
     if ((esr >> 26 & 0x3F) == 0x15) {   // svc instruction
-        regs[0] = do_syscall(regs[8], regs[0], regs[1], regs[2]);
+        regs[0] = do_syscall(regs[8], regs[0], regs[1], regs[2], regs[3]);
     } else {
         // User mode holds no kernel locks, so stopping it here is always safe
         report_fault(esr, far, elr);

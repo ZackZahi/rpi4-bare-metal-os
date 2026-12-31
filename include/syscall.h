@@ -1,7 +1,7 @@
 // syscall.h - System calls: how a program in user mode asks the kernel for something
 //
-// The program puts the number of the call in x8 and its arguments in x0, x1
-// and x2, then runs `svc #0`. That instruction switches the core to kernel mode
+// The program puts the number of the call in x8 and its arguments in x0 to
+// x3, then runs `svc #0`. That instruction switches the core to kernel mode
 // and jumps to the kernel's exception vector. The result comes back in x0, and
 // every other register is unchanged.
 //
@@ -18,8 +18,10 @@
 #define SYS_OPEN    5   // open(path, flags): returns a number for the file, or -1
 #define SYS_CLOSE   6   // close(fd): returns 0, or -1
 #define SYS_READ    7   // read(fd, buf, size): returns bytes read, 0 at the end, or -1
-#define SYS_READKEY 8   // read_key(): waits for one key, without echo. Returns it, or -1.
+#define SYS_READKEY 8   // read_key(), try_key(): one key, without echo. Returns it, or -1.
+                        //   Waits for it, unless the argument is KEY_NOWAIT.
 #define SYS_SPAWN   9   // spawn(path, argv, flags): starts a program. Returns its task ID, or -1.
+                        //   spawn_with(path, argv, flags, fds): the same, with SPAWN_FILES.
 #define SYS_WAIT    10  // wait(id, end, flags): waits until a program we started has ended.
                         //   Returns its ID, or -1 if there is no such program. If we lent
                         //   it the keyboard, we have that back then.
@@ -35,21 +37,35 @@
                         //   many tasks there are, or -1.
 #define SYS_KILL    17  // kill(id): ends a task. Returns 0, 1 if it is busy in the kernel
                         //   and will end when that is done, or -1 if there is no such
-                        //   task, or it is the kernel's shell or this process itself.
+                        //   task, or it is the kernel's own or this process itself.
 #define SYS_CATCH   18  // catch_ctrl_c(on): with on = 1, Ctrl+C no longer stops this
                         //   process while it has the keyboard itself. It is a key then.
                         //   0 turns that off. Returns 0, or -1.
+#define SYS_INFO    19  // system_info(info): fills in a system_info_t. Returns 0, or -1.
+#define SYS_PIPE    20  // make_pipe(fds): what is written to fds[1] can be read from fds[0].
+                        //   Reading gives 0 once everyone has closed fds[1]. Writing
+                        //   gives -1 once everyone has closed fds[0]. Returns 0, or -1.
+#define SYS_KIND    21  // fd_kind(fd): returns KIND_..., or -1 if it isn't open
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
 // the process anyway, in case it hangs.
 #define KEY_CTRL_C  3
 
-// The numbers (fd) that are open from the start. Files get higher ones.
+#define KEY_NOWAIT  1   // Argument of SYS_READKEY
+#define KEY_NONE    256 // What it returns then, if no key was pressed
+
+// The numbers (fd) that are open from the start. They are the serial port, unless
+// whoever started the program chose a file or a pipe (SPAWN_FILES). A program gives
+// them on to those that it starts. Files get higher numbers.
 #define FD_KEYBOARD 0   // read() waits for a whole line. Only in the foreground.
 #define FD_OUTPUT   1
-#define FD_ERRORS   2   // Same place as FD_OUTPUT: the serial port
+#define FD_ERRORS   2   // For messages that should be seen even if FD_OUTPUT is a file
 #define FD_FILES    3   // The first file
+
+#define KIND_SERIAL 0   // The keyboard or the screen
+#define KIND_FILE   1
+#define KIND_PIPE   2
 
 // Flags for open(). It needs at least one of the first two, and the last three
 // only work together with OPEN_WRITE.
@@ -64,6 +80,11 @@
 #define SPAWN_SURVIVE   2   // Only with SPAWN_KEYBOARD, for shells: Ctrl+C stops the
                             // program, but not us. Otherwise it stops both, even
                             // if we used catch_ctrl_c().
+#define SPAWN_FILES     4   // fds has 3 numbers of files that we have open. They become
+                            // the program's 0, 1 and 2. Otherwise it gets our own.
+#define SPAWN_JOIN      8   // Only with SPAWN_KEYBOARD: if a program that we started has
+                            // the keyboard now, they share it. We get it back when all
+                            // of them have ended, and Ctrl+C stops all of them.
 
 // For wait()
 #define WAIT_ANY        0   // As the id: whichever program ends first
@@ -79,7 +100,7 @@ typedef struct {
 
 #define END_EXIT    0       // It called exit(), or main() returned
 #define END_FAULT   1       // It did something it may not
-#define END_KILLED  2       // With the shell's kill command
+#define END_KILLED  2       // With kill()
 #define END_CTRL_C  3       // Or Ctrl+\ (see KEY_CTRL_C)
 
 #define DIR_NAME_MAX 32
@@ -94,18 +115,36 @@ typedef struct {
 
 // A task, from list_tasks()
 typedef struct {
-    unsigned int id;        // 0 is the kernel's shell
+    unsigned int id;        // 0 is the kernel's own
     unsigned int parent;    // ID of the process that started it, or 0 if none did.
                             // That one can have ended already.
     int state;              // STATE_...
     int core;               // The core it runs on, or -1
     char name[32];
     char waiting_for[16];   // Such as "sleep", if the state is STATE_WAITING
+    unsigned long sleep_left;   // Milliseconds, if it sleeps
 } task_info_t;
 
 #define STATE_READY   0     // Could run, but all cores are busy
 #define STATE_RUNNING 1
 #define STATE_WAITING 2
+
+#define SYSTEM_CORES 4
+
+// The whole system, from system_info()
+typedef struct {
+    unsigned long uptime;       // Microseconds since power-on
+    unsigned long timer_hz;     // Speed of the hardware timer
+    unsigned long page_size;    // In bytes
+    unsigned long pages;        // Memory that the kernel can hand out
+    unsigned long pages_free;
+    unsigned long max_tasks;    // How many there can be at once
+    struct {
+        unsigned long online;   // 1, or 0 if it never started or has crashed
+        unsigned long ticks;    // Timer ticks, 10 per second
+        unsigned long switches; // Times it switched to another task
+    } core[SYSTEM_CORES];
+} system_info_t;
 
 #ifndef USER_PROGRAM
 

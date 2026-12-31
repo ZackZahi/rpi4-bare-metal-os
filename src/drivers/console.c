@@ -4,46 +4,49 @@
 #include "uart.h"
 #include "vm.h"
 #include "task.h"
+#include "smp.h"
 
 #define LINE_SIZE 256
 
+// The rest of a line, if the process didn't take all of it. Two processes that share
+// the keyboard can both be in here, so what the user is typing is on the stack of
+// whoever reads it, and only this is shared.
 static struct {
     char text[LINE_SIZE];
     unsigned int used;      // Bytes in text
-    unsigned int read;      // How many of those the process already has
     unsigned int reader;    // Task ID of that process
-} line;
+} rest;
+static spinlock_t rest_lock = SPINLOCK_INIT;
 
-static void erase_last(void) {
-    line.used--;
-    uart_puts("\b \b");
+static void copy_bytes(char *dst, const char *src, unsigned long size) {
+    while (size--) *dst++ = *src++;
 }
 
-// Let the user type and edit one line
-static void read_line(void) {
-    line.used = 0;
-    line.read = 0;
+// Let the user type and edit one line. Returns its length.
+static unsigned int read_line(char *text) {
+    unsigned int used = 0;
     while (1) {
         unsigned char c = uart_getc();
         if (c == '\r' || c == '\n') {
-            line.text[line.used++] = '\n';
+            text[used++] = '\n';
             uart_puts("\n");
-            return;
+            return used;
         }
         if (c == KEY_CTRL_C) {                  // Only if the process catches it
-            line.text[0] = '\n';
-            line.used = 1;
+            text[0] = '\n';
             uart_puts("^C\n");
-            return;
+            return 1;
         }
         if (c == 0x04)                          // Ctrl+D: that's all
-            return;
-        if ((c == 0x7F || c == 0x08) && line.used > 0)
-            erase_last();
+            return used;
+        if ((c == 0x7F || c == 0x08) && used > 0) {
+            used--;
+            uart_puts("\b \b");
+        }
         if (c == 0x15)                          // Ctrl+U: start again
-            while (line.used > 0) erase_last();
-        if (c >= 32 && c < 127 && line.used < LINE_SIZE - 1) {
-            line.text[line.used++] = c;
+            for (; used > 0; used--) uart_puts("\b \b");
+        if (c >= 32 && c < 127 && used < LINE_SIZE - 1) {
+            text[used++] = c;
             uart_putc(c);
         }
     }
@@ -51,17 +54,28 @@ static void read_line(void) {
 
 long console_read(unsigned long user_buf, unsigned long size) {
     if (size == 0) return 0;
-    // What another process left isn't for us. It may even be half a line, if that
-    // process was stopped while the user was typing.
-    unsigned int self = get_current_task()->id;
-    if (line.reader != self || line.read == line.used) {
-        line.reader = self;
-        read_line();
-    }
+    char text[LINE_SIZE];
+    unsigned int used = 0;
 
-    unsigned long n = line.used - line.read;
-    if (n > size) n = size;
-    if (vm_copy_to_user(user_buf, line.text + line.read, n) != 0) return -1;
-    line.read += n;
+    // What another process left isn't for us
+    unsigned int self = get_current_task()->id;
+    unsigned long flags = spin_lock_irqsave(&rest_lock);
+    if (rest.reader == self) {
+        used = rest.used;
+        copy_bytes(text, rest.text, used);
+        rest.used = 0;
+    }
+    spin_unlock_irqrestore(&rest_lock, flags);
+    if (used == 0) used = read_line(text);
+
+    unsigned long n = used < size ? used : size;
+    if (vm_copy_to_user(user_buf, text, n) != 0) return -1;
+    if (n < used) {
+        flags = spin_lock_irqsave(&rest_lock);
+        rest.reader = self;
+        rest.used = used - n;
+        copy_bytes(rest.text, text + n, rest.used);
+        spin_unlock_irqrestore(&rest_lock, flags);
+    }
     return n;
 }

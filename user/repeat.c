@@ -5,7 +5,7 @@
 int main(int argc, char *argv[]) {
     int times = argc > 2 ? parse_number(argv[1]) : 0;
     if (times == 0) {
-        printf("Usage: run repeat TIMES PROGRAM ARGUMENTS\n");
+        print_error("Usage: repeat TIMES PROGRAM ARGUMENTS\n");
         return 1;
     }
 
@@ -14,14 +14,14 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < times; i++) {
         int id = spawn_named(command, SPAWN_KEYBOARD);
         if (id < 0) {
-            printf("repeat: can't start %s\n", command[0]);
+            print_error("repeat: can't start %s\n", command[0]);
             return 1;
         }
         process_end_t end;
         wait(id, &end, 0);
         if (end.reason != END_EXIT || end.code != 0) {
             char text[END_TEXT_MAX];
-            printf("repeat: %s %s, so I'm stopping\n", command[0], end_text(&end, text));
+            print_error("repeat: %s %s, so I'm stopping\n", command[0], end_text(&end, text));
             return 1;
         }
     }
