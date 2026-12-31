@@ -25,6 +25,7 @@
 #include "sd.h"
 #include "memory.h"
 #include "uart.h"
+#include "syscall.h"
 
 #define SLOT_SIZE       32
 #define SLOTS_PER_SECTOR (SD_SECTOR / SLOT_SIZE)
@@ -140,14 +141,14 @@ static int write_changes(change_t change) {
         }
         unsigned int copies = change == TABLE ? card.fats : 1;
         for (unsigned int i = 0; i < copies; i++)
-            if (sd_write(run[0]->sector + i * card.fat_sectors, count, bytes) != 0) return -1;
+            if (sd_write(run[0]->sector + i * card.fat_sectors, count, bytes) != 0) return ERR_CARD;
         for (unsigned int i = 0; i < count; i++) run[i]->change = NOTHING;
         changed_buffers -= count;
     }
 }
 
 static int write_all(void) {
-    if (card.failed) return -1;
+    if (card.failed) return ERR_CARD;
     if (write_changes(CONTENT) == 0 && write_changes(TABLE) == 0 && write_changes(ENTRIES) == 0)
         return 0;
     // Going on could make it worse
@@ -155,7 +156,7 @@ static int write_all(void) {
     uart_lock();
     uart_puts("\n[sd] The card can't be written any more. /sd doesn't work until the next boot.\n");
     uart_unlock();
-    return -1;
+    return ERR_CARD;
 }
 
 // Take the buffer that wasn't used for the longest time. At least half of them have
@@ -219,7 +220,7 @@ int fat_needs_sync(void) {
 }
 
 int fat_sync(void) {
-    if (!card.mounted || !fat_needs_sync()) return card.failed ? -1 : 0;
+    if (!card.mounted || !fat_needs_sync()) return card.failed ? ERR_CARD : 0;
     if (card.free_changed && card.info) {
         buffer_t *info = get_sector(card.info, 1);
         if (info) {
@@ -253,18 +254,19 @@ static unsigned char *in_table(buffer_t *table, unsigned int cluster) {
     return table->bytes + cluster % (SD_SECTOR / 4) * 4;
 }
 
-// Get the cluster after this one. *next is 0 if it is the last one. Returns 0, or -1.
+// Get the cluster after this one. *next is 0 if it is the last one. Returns 0, or
+// ERR_CARD.
 static int next_cluster(unsigned int cluster, unsigned int *next) {
     buffer_t *table = get_table(cluster, 1);
-    if (!table) return -1;
+    if (!table) return ERR_CARD;
     unsigned int value = get32(in_table(table, cluster)) & CLUSTER_MASK;
     *next = value >= LAST_CLUSTER ? 0 : value;
-    return *next == 0 || is_cluster(value) ? 0 : -1;
+    return *next == 0 || is_cluster(value) ? 0 : ERR_CARD;
 }
 
 static int set_table(unsigned int cluster, unsigned int value) {
     buffer_t *table = get_table(cluster, 1);
-    if (!table) return -1;
+    if (!table) return ERR_CARD;
     unsigned char *p = in_table(table, cluster);
     put32(p, (get32(p) & ~CLUSTER_MASK) | value);
     set_changed(table, TABLE);
@@ -292,6 +294,11 @@ static unsigned int take_cluster(void) {
     return 0;
 }
 
+// Why did take_cluster() return 0?
+static int no_cluster(void) {
+    return card.full ? ERR_DISK_FULL : ERR_CARD;
+}
+
 void fat_free(unsigned int first, unsigned int size) {
     // Only as many as the size says. If the power went off while the file was growing,
     // there can be more in the chain, which another file has got since then.
@@ -314,7 +321,7 @@ void fat_free(unsigned int first, unsigned int size) {
 }
 
 // Find cluster number `index` of a file. *cluster is 0 if the file is shorter.
-// Returns 0, or -1.
+// Returns 0, or ERR_CARD.
 static int find_cluster(fat_file_t *file, unsigned int index, unsigned int *cluster) {
     unsigned int at = 0, current = file->first;
     if (file->near_cluster && file->near_index <= index) {
@@ -323,12 +330,12 @@ static int find_cluster(fat_file_t *file, unsigned int index, unsigned int *clus
     }
     *cluster = 0;
     if (current == 0) return 0;
-    if (!is_cluster(current)) return -1;
+    if (!is_cluster(current)) return ERR_CARD;
     while (1) {
         file->near_index = at;
         file->near_cluster = current;
         if (at == index) break;
-        if (next_cluster(current, &current) != 0) return -1;
+        if (next_cluster(current, &current) != 0) return ERR_CARD;
         if (current == 0) return 0;
         at++;
     }
@@ -340,15 +347,15 @@ static int find_cluster(fat_file_t *file, unsigned int index, unsigned int *clus
 // reason in fat_free(), don't use one that is in the chain already.
 static int find_or_add_cluster(fat_file_t *file, unsigned int index, unsigned int *cluster) {
     if ((unsigned long)index * card.cluster_sectors * SD_SECTOR < file->size)
-        return find_cluster(file, index, cluster) == 0 && *cluster ? 0 : -1;
+        return find_cluster(file, index, cluster) == 0 && *cluster ? 0 : ERR_CARD;
     unsigned int last = 0;
-    if (index > 0 && (find_cluster(file, index - 1, &last) != 0 || !last)) return -1;
+    if (index > 0 && (find_cluster(file, index - 1, &last) != 0 || !last)) return ERR_CARD;
     *cluster = take_cluster();
-    if (!*cluster) return -1;
+    if (!*cluster) return no_cluster();
     if (index == 0) {
         file->first = *cluster;
     } else if (set_table(last, *cluster) != 0) {
-        return -1;
+        return ERR_CARD;
     }
     file->near_index = index;
     file->near_cluster = *cluster;
@@ -361,7 +368,7 @@ static int find_or_add_cluster(fat_file_t *file, unsigned int index, unsigned in
 static int update_entry(fat_file_t *file) {
     if (file->sector == 0) return 0;    // Deleted
     buffer_t *buffer = get_sector(file->sector, 1);
-    if (!buffer) return -1;
+    if (!buffer) return ERR_CARD;
     unsigned char *slot = buffer->bytes + file->offset;
     put16(slot + SLOT_CLUSTER_HIGH, file->first >> 16);
     put16(slot + SLOT_CLUSTER_LOW, file->first);
@@ -378,8 +385,8 @@ long fat_read(fat_file_t *file, unsigned int offset, unsigned long wanted,
     unsigned int in_cluster = offset % cluster_bytes / SD_SECTOR;
     unsigned int in_sector = offset % SD_SECTOR;
     unsigned int cluster;
-    if (offset >= file->size) return -1;
-    if (find_cluster(file, index, &cluster) != 0 || !cluster) return -1;
+    if (offset >= file->size) return ERR_CARD;
+    if (find_cluster(file, index, &cluster) != 0 || !cluster) return ERR_CARD;
     unsigned int sector = cluster_sector(cluster) + in_cluster;
 
     if (wanted > file->size - offset) wanted = file->size - offset;
@@ -395,10 +402,10 @@ long fat_read(fat_file_t *file, unsigned int offset, unsigned long wanted,
             together += card.cluster_sectors;
         }
         if (run > together) run = together;
-        if (!get_sector(sector, run)) return -1;
+        if (!get_sector(sector, run)) return ERR_CARD;
     }
     buffer_t *buffer = get_sector(sector, 1);
-    if (!buffer) return -1;
+    if (!buffer) return ERR_CARD;
     *data = buffer->bytes + in_sector;
     unsigned long n = SD_SECTOR - in_sector;
     return n < wanted ? n : wanted;
@@ -407,22 +414,26 @@ long fat_read(fat_file_t *file, unsigned int offset, unsigned long wanted,
 long fat_write(fat_file_t *file, unsigned int offset, const void *data, unsigned long size) {
     const unsigned char *from = data;
     unsigned int cluster_bytes = card.cluster_sectors * SD_SECTOR;
-    if (offset > file->size) return -1;
+    if (offset > file->size) return ERR_CARD;
     if (size > 0xFFFFFFFFu - offset) size = 0xFFFFFFFFu - offset;   // 4GB at most
 
     unsigned long done = 0;
+    int error = 0;
     while (done < size) {
         unsigned int in_sector = offset % SD_SECTOR;
         unsigned long n = SD_SECTOR - in_sector;
         if (n > size - done) n = size - done;
 
         unsigned int cluster;
-        if (find_or_add_cluster(file, offset / cluster_bytes, &cluster) != 0) break;
+        if ((error = find_or_add_cluster(file, offset / cluster_bytes, &cluster)) != 0) break;
         unsigned int sector = cluster_sector(cluster) + offset % cluster_bytes / SD_SECTOR;
         // After the end of the file, the sector has something old that was deleted
         buffer_t *buffer = n == SD_SECTOR || offset - in_sector >= file->size
                                ? get_empty_sector(sector) : get_sector(sector, 1);
-        if (!buffer) break;
+        if (!buffer) {
+            error = ERR_CARD;
+            break;
+        }
         for (unsigned long i = 0; i < n; i++)
             buffer->bytes[in_sector + i] = from ? from[done + i] : 0;
         set_changed(buffer, CONTENT);
@@ -432,8 +443,8 @@ long fat_write(fat_file_t *file, unsigned int offset, const void *data, unsigned
         if (offset > file->size) file->size = offset;
     }
     // Also if it failed: it can have a new cluster
-    if (update_entry(file) != 0) return -1;
-    return done || size == 0 ? (long)done : -1;
+    if (update_entry(file) != 0) return ERR_CARD;
+    return done ? (long)done : error;
 }
 
 int fat_truncate(fat_file_t *file) {
@@ -443,7 +454,7 @@ int fat_truncate(fat_file_t *file) {
     file->size = 0;
     file->near_cluster = 0;
     // First the card has to forget that these clusters are in the file
-    if (update_entry(file) != 0 || fat_sync() != 0) return -1;
+    if (update_entry(file) != 0 || fat_sync() != 0) return ERR_CARD;
     fat_free(first, size);
     return 0;
 }
@@ -495,16 +506,16 @@ static const unsigned char long_offsets[LONG_NAME_PART] = {
 
 // ---- Folders ----
 
-// Get a slot. Returns 1, 0 if the folder's clusters end before it, or -1.
+// Get a slot. Returns 1, 0 if the folder's clusters end before it, or ERR_CARD.
 static int get_slot(fat_file_t *dir, unsigned int index, buffer_t **buffer, unsigned char **slot) {
     unsigned int per_cluster = card.cluster_sectors * SLOTS_PER_SECTOR;
     unsigned int cluster;
     if (index >= MAX_SLOTS) return 0;
-    if (find_cluster(dir, index / per_cluster, &cluster) != 0) return -1;
+    if (find_cluster(dir, index / per_cluster, &cluster) != 0) return ERR_CARD;
     if (!cluster) return 0;
     unsigned int in_cluster = index % per_cluster / SLOTS_PER_SECTOR;
     *buffer = get_sector(cluster_sector(cluster) + in_cluster, card.cluster_sectors - in_cluster);
-    if (!*buffer) return -1;
+    if (!*buffer) return ERR_CARD;
     *slot = (*buffer)->bytes + index % SLOTS_PER_SECTOR * SLOT_SIZE;
     return 1;
 }
@@ -664,7 +675,7 @@ static int make_short(const char *name, unsigned char *out) {
     return exact;
 }
 
-// Is this 8.3 name in the folder? Returns 1, 0, or -1.
+// Is this 8.3 name in the folder? Returns 1, 0, or ERR_CARD.
 static int short_exists(fat_file_t *dir, const unsigned char *name) {
     unsigned char padded[SLOT_CASE + 1];
     for (int i = 0; i < 11; i++) padded[i] = name[i];
@@ -703,27 +714,27 @@ static int make_unique(fat_file_t *dir, const char *name, unsigned char *out) {
         int exists = short_exists(dir, out);
         if (exists <= 0) return exists;
     }
-    return -1;
+    return ERR_NAME;
 }
 
 // Add a cluster of empty slots to a folder
 static int grow_folder(fat_file_t *dir, unsigned int index) {
     unsigned int cluster = take_cluster();
-    if (!cluster) return -1;
+    if (!cluster) return no_cluster();
     for (unsigned int i = 0; i < card.cluster_sectors; i++) {
         buffer_t *buffer = get_empty_sector(cluster_sector(cluster) + i);
-        if (!buffer) return -1;
+        if (!buffer) return ERR_CARD;
         set_changed(buffer, CONTENT);
     }
     // The empty slots must be on the card before the folder leads to them
     unsigned int last;
-    if (fat_sync() != 0) return -1;
-    if (find_cluster(dir, index - 1, &last) != 0 || !last) return -1;
-    if (set_table(last, cluster) != 0) return -1;
+    if (fat_sync() != 0) return ERR_CARD;
+    if (find_cluster(dir, index - 1, &last) != 0 || !last) return ERR_CARD;
+    if (set_table(last, cluster) != 0) return ERR_CARD;
     return fat_sync();
 }
 
-// Find free slots next to each other. Returns the first one, or -1.
+// Find free slots next to each other. Returns the first one, or an error.
 static long find_slots(fat_file_t *dir, unsigned int count) {
     unsigned int per_cluster = card.cluster_sectors * SLOTS_PER_SECTOR;
     unsigned int found = 0;
@@ -733,10 +744,11 @@ static long find_slots(fat_file_t *dir, unsigned int count) {
         unsigned char *slot;
         int result = get_slot(dir, index, &buffer, &slot);
         if (result == 0 && index > 0 && index % per_cluster == 0) {
-            if (grow_folder(dir, index / per_cluster) != 0) return -1;
+            int error = grow_folder(dir, index / per_cluster);
+            if (error) return error;
             result = get_slot(dir, index, &buffer, &slot);
         }
-        if (result <= 0) return -1;
+        if (result <= 0) return result < 0 ? result : ERR_DISK_FULL;
         if (slot[0] == SLOT_END) after_end = 1;
         if (after_end && slot[0] != SLOT_END) {
             slot[0] = SLOT_END;     // So that the end is still the end when we move it
@@ -752,7 +764,7 @@ static long find_slots(fat_file_t *dir, unsigned int count) {
         }
         return index + 1 - count;
     }
-    return -1;
+    return ERR_DISK_FULL;       // The folder can't have more
 }
 
 static void fill_slot(unsigned char *slot, const unsigned char *short_name, int attributes,
@@ -784,13 +796,15 @@ static unsigned int make_folder(unsigned int parent) {
 }
 
 int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry) {
-    if (!name_allowed(name)) return -1;
-    if (fat_find(dir, name, entry) != 0) return -1;
+    if (!name_allowed(name)) return ERR_NAME;
+    int found = fat_find(dir, name, entry);
+    if (found != 0) return found < 0 ? found : ERR_EXISTS;
 
     unsigned char short_name[SLOT_CASE + 1];
     char text[13];
     int exact = make_short(name, short_name);
-    if (!exact && make_unique(dir, name, short_name) != 0) return -1;
+    int error = exact ? 0 : make_unique(dir, name, short_name);
+    if (error) return error;
     short_name[SLOT_CASE] = 0;
     short_to_text(short_name, text);
     int same = 1;           // Even without a long name?
@@ -798,19 +812,19 @@ int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry
     unsigned int parts = same ? 0 : (length(name) + LONG_NAME_PART - 1) / LONG_NAME_PART;
 
     long first = find_slots(dir, parts + 1);
-    if (first < 0) return -1;
+    if (first < 0) return first;
     unsigned int cluster = 0;
     if (is_dir) {
         // A folder in the root says 0 instead of the root's cluster
         cluster = make_folder(dir->sector ? dir->first : 0);
-        if (!cluster) return -1;
+        if (!cluster) return no_cluster();
     }
 
     int checksum = short_checksum(short_name);
     for (unsigned int i = 0; i <= parts; i++) {
         buffer_t *buffer;
         unsigned char *slot;
-        if (get_slot(dir, first + i, &buffer, &slot) != 1) return -1;
+        if (get_slot(dir, first + i, &buffer, &slot) != 1) return ERR_CARD;
         if (i == parts) {
             fill_slot(slot, short_name, is_dir ? ATTR_FOLDER : ATTR_CHANGED, cluster);
         } else {
@@ -829,15 +843,15 @@ int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry
         set_changed(buffer, ENTRIES);
     }
     // The empty slots of a new folder must be on the card before one of them is used
-    if (is_dir && fat_sync() != 0) return -1;
-    return fat_find(dir, name, entry) == 1 ? 0 : -1;
+    if (is_dir && fat_sync() != 0) return ERR_CARD;
+    return fat_find(dir, name, entry) == 1 ? 0 : ERR_CARD;
 }
 
 int fat_remove(fat_file_t *dir, fat_file_t *file) {
     for (unsigned int i = 0; i < file->slots; i++) {
         buffer_t *buffer;
         unsigned char *slot;
-        if (get_slot(dir, file->slot + i, &buffer, &slot) != 1) return -1;
+        if (get_slot(dir, file->slot + i, &buffer, &slot) != 1) return ERR_CARD;
         slot[0] = SLOT_DELETED;
         set_changed(buffer, ENTRIES);
     }
@@ -892,7 +906,7 @@ static int count_free(void) {
     card.free = 0;
     for (unsigned int cluster = 2; cluster < card.clusters + 2; ) {
         buffer_t *table = get_table(cluster, MAX_RUN);
-        if (!table) return -1;
+        if (!table) return ERR_CARD;
         do {
             if (!(get32(in_table(table, cluster)) & CLUSTER_MASK)) card.free++;
             cluster++;

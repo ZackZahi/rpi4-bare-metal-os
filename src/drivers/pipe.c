@@ -67,7 +67,7 @@ int pipe_write(pipe_t *pipe, const void *data, unsigned long size) {
         unsigned long flags = sched_lock("pipe_write");
         if (!pipe->read_open) {
             spin_unlock_irqrestore(&scheduler_lock, flags);
-            return -1;
+            return ERR_PIPE;
         }
         if (size <= PIPE_SIZE - pipe->count) {
             for (unsigned long i = 0; i < size; i++)

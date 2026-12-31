@@ -2,7 +2,8 @@
 
 #include "user.h"
 
-static void count(int fd, const char *name) {
+// Returns 0, or 1 if it can't be read
+static int count(int fd, const char *name) {
     static char buf[512];
     unsigned long lines = 0, words = 0, bytes = 0;
     int in_word = 0;
@@ -17,19 +18,20 @@ static void count(int fd, const char *name) {
         }
     }
     printf("%lu lines, %lu words, %lu bytes%s%s\n", lines, words, bytes, *name ? "  " : "", name);
+    if (n < 0) print_error("wc: can't read: %s\n", error_text(n));
+    return n < 0;
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2) count(FD_KEYBOARD, "");
-    int result = 0;
+    int result = argc < 2 ? count(FD_KEYBOARD, "") : 0;
     for (int i = 1; i < argc; i++) {
         int fd = open(argv[i], OPEN_READ);
         if (fd < 0) {
-            print_error("wc: can't open %s\n", argv[i]);
+            print_error("wc: can't open %s: %s\n", argv[i], error_text(fd));
             result = 1;
             continue;
         }
-        count(fd, argv[i]);
+        result |= count(fd, argv[i]);
         close(fd);
     }
     return result;

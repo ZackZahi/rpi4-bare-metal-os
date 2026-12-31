@@ -9,9 +9,9 @@ int main(int argc, char *argv[]) {
     }
     int result = 0;
     for (int i = 1; i < argc; i++) {
-        if (make_dir(argv[i]) != 0) {
-            print_error("mkdir: can't create %s (it exists, or the folder it goes in doesn't)\n",
-                        argv[i]);
+        int error = make_dir(argv[i]);
+        if (error) {
+            print_error("mkdir: can't create %s: %s\n", argv[i], error_text(error));
             result = 1;
         }
     }

@@ -37,6 +37,10 @@ static spinlock_t node_lock = SPINLOCK_INIT;
 
 static fs_node_t node_pool[FS_MAX_NODES];       // A node without a name is free
 
+// When one of the functions that return a node returns 0, this says why: ERR_...
+// fs_mutex protects it.
+static int why;
+
 static fs_node_t *root = 0;
 static fs_node_t *card_root = 0;                // /sd, if there is a card
 
@@ -90,8 +94,10 @@ static fs_node_t *alloc_node(const char *name, fs_node_type_t type) {
     }
     spin_unlock_irqrestore(&node_lock, flags);
 
-    if (!node)
+    if (!node) {
         uart_puts("[fs] ERROR: node pool full\n");
+        why = ERR_NO_MEMORY;
+    }
     return node;
 }
 
@@ -188,7 +194,8 @@ static fs_node_t *card_node(fs_node_t *dir, const fat_entry_t *entry) {
 static fs_node_t *create_child(fs_node_t *dir, const char *name, fs_node_type_t type) {
     if (dir->on_card) {
         fat_entry_t entry;
-        if (fat_create(&dir->card, name, type == FS_DIR, &entry) != 0) return 0;
+        why = fat_create(&dir->card, name, type == FS_DIR, &entry);
+        if (why != 0) return 0;
         return card_node(dir, &entry);
     }
     fs_node_t *node = alloc_node(name, type);
@@ -199,10 +206,16 @@ static fs_node_t *create_child(fs_node_t *dir, const char *name, fs_node_type_t 
 // ---- Find child by name in a directory ----
 
 static fs_node_t *find_child(fs_node_t *dir, const char *name) {
-    if (!dir || dir->type != FS_DIR) return 0;
+    if (!dir || dir->type != FS_DIR) {
+        why = ERR_NOT_FOLDER;
+        return 0;
+    }
+    why = ERR_NOT_FOUND;
     if (dir->on_card) {
         fat_entry_t entry;
-        return fat_find(&dir->card, name, &entry) == 1 ? card_node(dir, &entry) : 0;
+        int result = fat_find(&dir->card, name, &entry);
+        if (result < 0) why = result;
+        return result == 1 ? card_node(dir, &entry) : 0;
     }
     fs_node_t *child = dir->children;
     while (child) {
@@ -214,6 +227,11 @@ static fs_node_t *find_child(fs_node_t *dir, const char *name) {
 }
 
 // ---- Path resolution ----
+
+static fs_node_t *was_removed(void) {
+    why = ERR_NOT_FOUND;
+    return 0;
+}
 
 // Parse next component from path. Returns length, advances *path.
 static int next_component(const char **path, char *comp, int maxlen) {
@@ -253,7 +271,7 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
     if (!last_slash) {
         // No slash — basename is the whole thing, parent is cur
         fs_strncpy(basename, path, FS_NAME_MAX - 1);
-        return cur->parent ? cur : 0;   // 0 if cur was removed
+        return cur->parent ? cur : was_removed();
     }
 
     // Walk to the parent directory
@@ -263,16 +281,20 @@ static fs_node_t *resolve_parent(const char *path, char *basename) {
 
         if (fs_strcmp(comp, ".") == 0) continue;
         if (fs_strcmp(comp, "..") == 0) {
-            if (!cur->parent) return 0;     // It was removed
+            if (!cur->parent) return was_removed();
             cur = cur->parent;
             continue;
         }
 
         fs_node_t *child = find_child(cur, comp);
-        if (!child || child->type != FS_DIR) return 0;
+        if (!child) return 0;
+        if (child->type != FS_DIR) {
+            why = ERR_NOT_FOLDER;
+            return 0;
+        }
         cur = child;
     }
-    if (!cur->parent) return 0;
+    if (!cur->parent) return was_removed();
 
     // Extract basename (after last slash)
     last_slash++;
@@ -314,7 +336,7 @@ static fs_node_t *resolve_locked(const char *path) {
     while (next_component(&path, comp, FS_NAME_MAX) > 0) {
         if (fs_strcmp(comp, ".") == 0) continue;
         if (fs_strcmp(comp, "..") == 0) {
-            if (!cur->parent) return 0;     // It was removed
+            if (!cur->parent) return was_removed();
             cur = cur->parent;
             continue;
         }
@@ -371,7 +393,7 @@ static fs_node_t *touch_locked(const char *path) {
     return create_child(parent, basename, FS_FILE);
 }
 
-// Make a file empty. Returns 0, or -1.
+// Make a file empty. Returns 0, or an error.
 static int truncate(fs_node_t *node) {
     if (node->on_card) return fat_truncate(&node->card);
     kfree(node->data);
@@ -434,25 +456,37 @@ static fs_node_t *write_locked(const char *path, const void *data, unsigned long
 
 // The other functions cut a name that is too long, but a program should get an
 // error, not another file than it asked for
-static int names_fit(const char *path) {
+static int check_path(const char *path) {
     int len = 0;
+    if (!path[0]) return ERR_NOT_FOUND;
     for (; *path; path++) {
         len = *path == '/' ? 0 : len + 1;
-        if (len >= FS_NAME_MAX) return 0;
+        if (len >= FS_NAME_MAX) return ERR_NAME;
     }
-    return 1;
+    return 0;
+}
+
+// Find the folder in which to create something that isn't there yet, and the name that it
+// gets. Returns 0 if that is impossible.
+static fs_node_t *resolve_new(const char *path, char *basename) {
+    fs_node_t *parent = resolve_parent(path, basename);
+    if (parent && !basename[0]) {
+        why = ERR_NAME;
+        return 0;
+    }
+    return parent;
 }
 
 // Put a new open file in the current process's table. The caller holds fs_mutex, so
 // if the process is killed, it only ends when the table has it. Returns the number,
-// or -1.
+// or an error.
 static int add_file(fs_node_t *node, pipe_t *pipe, unsigned int flags) {
     fs_files_t *files = get_current_task()->files;
     int fd = FD_FILES;
     while (fd < FS_MAX_FDS && files->file[fd]) fd++;
-    if (fd == FS_MAX_FDS) return -1;
+    if (fd == FS_MAX_FDS) return ERR_TOO_MANY_FILES;
     fs_file_t *file = kmalloc(sizeof(*file));
-    if (!file) return -1;
+    if (!file) return ERR_NO_MEMORY;
 
     file->users = 1;
     file->node = node;
@@ -470,9 +504,9 @@ static int add_file(fs_node_t *node, pipe_t *pipe, unsigned int flags) {
 
 static int open_pipe_locked(int fds[2]) {
     pipe_t *pipe = pipe_create();
-    if (!pipe) return -1;
+    if (!pipe) return ERR_NO_MEMORY;
     fds[0] = add_file(0, pipe, OPEN_READ);
-    fds[1] = fds[0] < 0 ? -1 : add_file(0, pipe, OPEN_WRITE);
+    fds[1] = fds[0] < 0 ? fds[0] : add_file(0, pipe, OPEN_WRITE);
     if (fds[1] >= 0) return 0;
 
     fs_files_t *files = get_current_task()->files;
@@ -483,20 +517,21 @@ static int open_pipe_locked(int fds[2]) {
         pipe_close(pipe, 0);
     }
     pipe_close(pipe, 1);        // Now both ends are closed, which frees it
-    return -1;
+    return fds[1];
 }
 
 static int open_locked(const char *path, unsigned int flags) {
-    if (!path[0] || !names_fit(path)) return -1;
+    int error = check_path(path);
+    if (error) return error;
     fs_node_t *node = resolve_locked(path);
-    if (!node && (flags & OPEN_CREATE)) {
+    if (!node && why == ERR_NOT_FOUND && (flags & OPEN_CREATE)) {
         char basename[FS_NAME_MAX];
-        fs_node_t *parent = resolve_parent(path, basename);
-        if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
-        node = create_child(parent, basename, FS_FILE);
+        fs_node_t *parent = resolve_new(path, basename);
+        if (parent) node = create_child(parent, basename, FS_FILE);
     }
-    if (!node || node->type != FS_FILE) return -1;
-    if (node->on_card && node->card.read_only && (flags & OPEN_WRITE)) return -1;
+    if (!node) return why;
+    if (node->type != FS_FILE) return ERR_IS_FOLDER;
+    if (node->on_card && node->card.read_only && (flags & OPEN_WRITE)) return ERR_READ_ONLY;
 
     fs_files_t *files = get_current_task()->files;
     // A program that empties a file which it has open would lose what it was going to
@@ -504,14 +539,14 @@ static int open_locked(const char *path, unsigned int flags) {
     if (flags & OPEN_TRUNCATE)
         for (int i = 0; i < FS_MAX_FDS; i++)
             if (files->file[i] && files->file[i]->node == node &&
-                (files->file[i]->flags & OPEN_READ)) return -1;
+                (files->file[i]->flags & OPEN_READ)) return ERR_IN_USE;
 
     int fd = add_file(node, 0, flags);
-    if (fd >= 0 && (flags & OPEN_TRUNCATE) && truncate(node) != 0) {
+    if (fd >= 0 && (flags & OPEN_TRUNCATE) && (error = truncate(node)) != 0) {
         fs_file_t *file = files->file[fd];
         files->file[fd] = 0;
         fs_close(file);
-        return -1;
+        return error;
     }
     return fd;
 }
@@ -522,8 +557,8 @@ static long read_card(fs_file_t *file, unsigned long user_buf, unsigned long siz
     while (done < size && file->offset < card->size) {
         const unsigned char *data;
         long n = fat_read(card, file->offset, size - done, &data);
-        if (n < 0 || vm_copy_to_user(user_buf + done, data, n) != 0)
-            return done ? (long)done : -1;
+        long error = n < 0 ? n : vm_copy_to_user(user_buf + done, data, n);
+        if (error) return done ? (long)done : error;
         file->offset += n;
         done += n;
     }
@@ -535,11 +570,13 @@ static long write_card(fs_file_t *file, const void *data, unsigned long size) {
     unsigned long offset = (file->flags & OPEN_APPEND) ? card->size : file->offset;
     if (size == 0) return 0;
     // If someone else made the file shorter, we are past its end
-    if (card->size < offset &&
-        fat_write(card, card->size, 0, offset - card->size) < 0) return -1;
-    if (card->size < offset) return -1;
+    while (card->size < offset) {
+        long added = fat_write(card, card->size, 0, offset - card->size);
+        if (added <= 0) return added ? added : ERR_TOO_BIG;
+    }
     long written = fat_write(card, offset, data, size);
-    if (written <= 0) return -1;
+    if (written < 0) return written;
+    if (written == 0) return ERR_TOO_BIG;
     file->offset = offset + written;
     return written;
 }
@@ -549,7 +586,7 @@ static long read_open_locked(fs_file_t *file, unsigned long user_buf, unsigned l
     if (node->on_card) return read_card(file, user_buf, size);
     if (file->offset >= node->size) return 0;
     if (size > node->size - file->offset) size = node->size - file->offset;
-    if (vm_copy_to_user(user_buf, node->data + file->offset, size) != 0) return -1;
+    if (vm_copy_to_user(user_buf, node->data + file->offset, size) != 0) return ERR_ADDRESS;
     file->offset += size;
     return size;
 }
@@ -581,9 +618,9 @@ static long write_open_locked(fs_file_t *file, const void *data, unsigned long s
     if (node->on_card) return write_card(file, data, size);
     unsigned long offset = (file->flags & OPEN_APPEND) ? node->size : file->offset;
     if (size == 0) return 0;
-    if (offset >= FS_MAX_FILE) return -1;
+    if (offset >= FS_MAX_FILE) return ERR_TOO_BIG;
     if (size > FS_MAX_FILE - offset) size = FS_MAX_FILE - offset;
-    if (!reserve(node, offset + size)) return -1;
+    if (!reserve(node, offset + size)) return ERR_NO_MEMORY;
 
     // If someone else made the file shorter, we are past its end. The gap must
     // not show what was in this memory before.
@@ -605,15 +642,17 @@ static long list_card(fs_node_t *dir, unsigned long user_entries, unsigned long 
         fs_strcpy(entry.name, found.name);
         if (vm_copy_to_user(user_entries + (count - 1) * sizeof(entry), &entry,
                             sizeof(entry)) != 0)
-            return -1;
+            return ERR_ADDRESS;
     }
-    return result < 0 ? -1 : (long)count;
+    return result < 0 ? result : (long)count;
 }
 
 static long list_locked(const char *path, unsigned long user_entries, unsigned long max) {
-    if (!path[0] || !names_fit(path)) return -1;
+    int error = check_path(path);
+    if (error) return error;
     fs_node_t *dir = resolve_locked(path);
-    if (!dir || dir->type != FS_DIR) return -1;
+    if (!dir) return why;
+    if (dir->type != FS_DIR) return ERR_NOT_FOLDER;
     if (dir->on_card) return list_card(dir, user_entries, max);
 
     unsigned long count = 0;
@@ -623,42 +662,48 @@ static long list_locked(const char *path, unsigned long user_entries, unsigned l
         dir_entry_t entry = { { 0 }, node->size, node->type == FS_DIR };
         fs_strcpy(entry.name, node->name);
         if (vm_copy_to_user(user_entries + count * sizeof(entry), &entry, sizeof(entry)) != 0)
-            return -1;
+            return ERR_ADDRESS;
     }
     return count;
 }
 
 static int remove_locked(const char *path) {
-    if (!path[0] || !names_fit(path)) return -1;
+    int error = check_path(path);
+    if (error) return error;
     fs_node_t *node = resolve_locked(path);
-    if (!node || node == root || node->children) return -1;
-    if (!node->parent) return -1;       // Removed already, but we are still in it
-    if (node == card_root) return -1;
+    if (!node) return why;
+    if (node == root || node == card_root) return ERR_NOT_ALLOWED;
+    if (node->children) return ERR_NOT_EMPTY;
+    if (!node->parent) return ERR_NOT_FOUND;    // Removed already, but we are still in it
     if (node->on_card) {
         fat_entry_t entry;
         unsigned int position = 0;
-        if (node->card.read_only) return -1;
-        if (node->type == FS_DIR && fat_next(&node->card, &position, &entry) != 0) return -1;
-        if (fat_remove(&node->parent->card, &node->card) != 0) return -1;
+        if (node->card.read_only) return ERR_READ_ONLY;
+        int found = node->type == FS_DIR ? fat_next(&node->card, &position, &entry) : 0;
+        if (found != 0) return found < 0 ? found : ERR_NOT_EMPTY;
+        if ((error = fat_remove(&node->parent->card, &node->card)) != 0) return error;
     }
     remove_child(node->parent, node);
     return 0;
 }
 
 static int make_dir_locked(const char *path) {
-    if (!path[0] || !names_fit(path)) return -1;
-    if (resolve_locked(path)) return -1;        // Also for "." and "..", which always exist
+    int error = check_path(path);
+    if (error) return error;
+    if (resolve_locked(path)) return ERR_EXISTS;        // Also for "." and ".."
+    if (why != ERR_NOT_FOUND) return why;
 
     char basename[FS_NAME_MAX];
-    fs_node_t *parent = resolve_parent(path, basename);
-    if (!parent || parent->type != FS_DIR || !basename[0]) return -1;
-    return create_child(parent, basename, FS_DIR) ? 0 : -1;
+    fs_node_t *parent = resolve_new(path, basename);
+    return parent && create_child(parent, basename, FS_DIR) ? 0 : why;
 }
 
 static int change_dir_locked(const char *path) {
-    if (!path[0] || !names_fit(path)) return -1;
+    int error = check_path(path);
+    if (error) return error;
     fs_node_t *dir = resolve_locked(path);
-    if (!dir || dir->type != FS_DIR) return -1;
+    if (!dir) return why;
+    if (dir->type != FS_DIR) return ERR_NOT_FOLDER;
 
     fs_files_t *files = get_current_task()->files;
     unsigned long flags = spin_lock_irqsave(&node_lock);
@@ -675,10 +720,10 @@ static int current_path_locked(char *path) {
     int start = FS_PATH_MAX - 1;
     text[start] = '\0';
     for (fs_node_t *dir = current_dir(); dir != root; dir = dir->parent) {
-        if (!dir->parent) return -1;            // It was removed
+        if (!dir->parent) return ERR_NOT_FOUND; // It was removed
         int len = 0;
         while (dir->name[len]) len++;
-        if (len + 1 > start) return -1;
+        if (len + 1 > start) return ERR_TOO_BIG;
         start -= len;
         copy_bytes(&text[start], dir->name, len);
         text[--start] = '/';
@@ -690,16 +735,16 @@ static int current_path_locked(char *path) {
 
 static long load_card(fat_file_t *file, void **data) {
     if (file->size == 0) return 0;
-    if (file->size > FS_MAX_FILE) return FS_ERR_TOO_BIG;
+    if (file->size > FS_MAX_FILE) return ERR_TOO_BIG;
     unsigned char *copy = kmalloc(file->size);
-    if (!copy) return FS_ERR_NO_MEMORY;
+    if (!copy) return ERR_NO_MEMORY;
     unsigned long done = 0;
     while (done < file->size) {
         const unsigned char *piece;
         long n = fat_read(file, done, file->size - done, &piece);
         if (n < 0) {
             kfree(copy);
-            return FS_ERR_CARD;
+            return n;
         }
         copy_bytes(copy + done, piece, n);
         done += n;
@@ -710,15 +755,16 @@ static long load_card(fat_file_t *file, void **data) {
 
 static long load_locked(const char *path, void **data) {
     *data = 0;
-    if (!names_fit(path)) return FS_ERR_NOT_FOUND;
+    int error = check_path(path);
+    if (error) return error;
     fs_node_t *file = resolve_locked(path);
-    if (!file) return FS_ERR_NOT_FOUND;
-    if (file->type != FS_FILE) return FS_ERR_IS_DIR;
+    if (!file) return why;
+    if (file->type != FS_FILE) return ERR_IS_FOLDER;
     if (file->on_card) return load_card(&file->card, data);
 
     if (file->size == 0) return 0;
     *data = kmalloc(file->size);
-    if (!*data) return FS_ERR_NO_MEMORY;
+    if (!*data) return ERR_NO_MEMORY;
     copy_bytes(*data, file->data, file->size);
     return file->size;
 }
@@ -764,7 +810,7 @@ int fs_card_space(disk_info_t *info) {
     mutex_lock(&fs_mutex);
     fat_space(&info->size, &info->free);
     unlock();
-    return card_root ? 0 : -1;
+    return card_root ? 0 : ERR_CARD;
 }
 
 fs_node_t *fs_resolve(const char *path) {

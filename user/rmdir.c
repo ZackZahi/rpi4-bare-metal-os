@@ -10,11 +10,9 @@ int main(int argc, char *argv[]) {
     int result = 0;
     for (int i = 1; i < argc; i++) {
         long count = list_dir(argv[i], 0, 0);       // Only counts what is in it
-        const char *problem = count < 0              ? "is not a folder" :
-                              count > 0              ? "is not empty" :
-                              remove(argv[i]) != 0   ? "can't be deleted" : 0;
-        if (problem) {
-            print_error("rmdir: %s %s\n", argv[i], problem);
+        long error = count > 0 ? ERR_NOT_EMPTY : count < 0 ? count : remove(argv[i]);
+        if (error) {
+            print_error("rmdir: can't delete %s: %s\n", argv[i], error_text(error));
             result = 1;
         }
     }

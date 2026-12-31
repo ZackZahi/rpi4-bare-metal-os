@@ -19,20 +19,16 @@ static int print_all(int fd) {
         last = buf[n - 1];
     }
     if (to_screen && last != '\n') printf("\n");      // So the prompt gets its own line
-    return n;       // 0 at the end, -1 if it can't be read
+    if (n < 0) print_error("cat: can't read: %s\n", error_text(n));
+    return n < 0;
 }
 
 int main(int argc, char *argv[]) {
-    if (argc < 2 && print_all(FD_KEYBOARD) < 0) {
-        print_error("cat: can't read the keyboard in the background\n");
-        return 1;
-    }
-
-    int result = 0;
+    int result = argc < 2 ? print_all(FD_KEYBOARD) : 0;
     for (int i = 1; i < argc; i++) {
         int fd = open(argv[i], OPEN_READ);
         if (fd < 0) {
-            print_error("cat: can't open %s\n", argv[i]);
+            print_error("cat: can't open %s: %s\n", argv[i], error_text(fd));
             result = 1;
             continue;
         }

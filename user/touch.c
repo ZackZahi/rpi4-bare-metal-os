@@ -11,7 +11,7 @@ int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         int fd = open(argv[i], OPEN_WRITE | OPEN_CREATE);
         if (fd < 0) {
-            print_error("touch: can't create %s\n", argv[i]);
+            print_error("touch: can't create %s: %s\n", argv[i], error_text(fd));
             result = 1;
             continue;
         }

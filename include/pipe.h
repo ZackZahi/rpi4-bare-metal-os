@@ -21,7 +21,7 @@ pipe_t *pipe_create(void);
 long pipe_read(pipe_t *pipe, void *data, unsigned long size);
 
 // Write all of it in one piece, which doesn't get mixed with what others write.
-// Returns 0, or -1 if nobody has the reading end open any more.
+// Returns 0, or ERR_PIPE if nobody has the reading end open any more.
 int pipe_write(pipe_t *pipe, const void *data, unsigned long size);
 
 // Close one end, and free the pipe if the other one is closed already. Never

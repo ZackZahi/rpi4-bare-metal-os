@@ -14,7 +14,7 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < times; i++) {
         int id = spawn_named(command, SPAWN_KEYBOARD);
         if (id < 0) {
-            print_error("repeat: can't start %s\n", command[0]);
+            print_error("repeat: can't start %s: %s\n", command[0], error_text(id));
             return 1;
         }
         process_end_t end;

@@ -10,7 +10,7 @@ int main(int argc, char *argv[]) {
     }
     static reader_t input = { FD_KEYBOARD };
     if (argc == 3 && (input.fd = open(argv[2], OPEN_READ)) < 0) {
-        print_error("head: can't open %s\n", argv[2]);
+        print_error("head: can't open %s: %s\n", argv[2], error_text(input.fd));
         return 1;
     }
     char line[512];

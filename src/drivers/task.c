@@ -327,8 +327,14 @@ static task_t *find_borrower(const task_t *lender) {
     return 0;
 }
 
+// Return an error, and say why in the words of the kernel's own messages
+static int fail(int code, const char *text, const char **error) {
+    *error = text;
+    return code;
+}
+
 // entry_point: for a task in kernel mode. A process has the other arguments
-// instead. Returns the task's ID, or -1 and why in *error.
+// instead. Returns the task's ID, or ERR_... and why in *error.
 static int create_task(const char *name, void (*entry_point)(void),
                        const user_start_t *user, remains_t memory, int spawn_flags,
                        const char **error) {
@@ -338,8 +344,7 @@ static int create_task(const char *name, void (*entry_point)(void),
     // Ctrl+C while a process was starting another one is meant for both
     if (self->kill_pending) {
         spin_unlock_irqrestore(&scheduler_lock, flags);
-        *error = "stopped";
-        return -1;
+        return fail(ERR_NOT_ALLOWED, "stopped", error);
     }
 
     child_t *child = 0;
@@ -348,8 +353,7 @@ static int create_task(const char *name, void (*entry_point)(void),
             if (self->children[i].id == 0) child = &self->children[i];
         if (!child) {
             spin_unlock_irqrestore(&scheduler_lock, flags);
-            *error = "too many programs that weren't waited for";
-            return -1;
+            return fail(ERR_TOO_MANY_TASKS, "too many programs that weren't waited for", error);
         }
     }
 
@@ -363,8 +367,7 @@ static int create_task(const char *name, void (*entry_point)(void),
     }
     if (!task) {
         spin_unlock_irqrestore(&scheduler_lock, flags);
-        *error = "too many tasks";
-        return -1;
+        return fail(ERR_TOO_MANY_TASKS, "too many tasks", error);
     }
 
     unsigned int id = next_task_id++;
@@ -437,17 +440,18 @@ static void free_remains(remains_t *r) {
 
 // Put the arguments at the start of a new process's stack: first the array of
 // pointers that argv points to, which ends with a 0, then the text.
-static const char *push_args(vm_space_t *space, int argc, const char *const argv[],
-                             user_start_t *start) {
+// Returns 0, or an error.
+static int push_args(vm_space_t *space, int argc, const char *const argv[],
+                     user_start_t *start, const char **error) {
     unsigned long text_size = 0;
     for (int i = 0; i < argc; i++) {
         const char *p = argv[i];
         while (*p) p++;
         text_size += p - argv[i] + 1;
-        if (text_size > PROCESS_ARGS_MAX) return "arguments are too long";
+        if (text_size > PROCESS_ARGS_MAX) return fail(ERR_TOO_BIG, "arguments are too long", error);
     }
     unsigned long array_size = (argc + 1) * sizeof(char *);
-    if (array_size > PROCESS_ARGS_MAX - text_size) return "too many arguments";
+    if (array_size > PROCESS_ARGS_MAX - text_size) return fail(ERR_TOO_BIG, "too many arguments", error);
 
     unsigned long text = PROCESS_END - text_size;
     unsigned long array = (text - array_size) & ~15UL;  // The stack must be 16-byte aligned
@@ -468,24 +472,25 @@ static const char *push_args(vm_space_t *space, int argc, const char *const argv
 }
 
 // Fill a new address space: the program, and its stack with the arguments.
-// Returns 0, or what went wrong.
-static const char *load_program(vm_space_t *space, const char *path, int argc,
-                                const char *const argv[], user_start_t *start) {
+// Returns 0, or an error.
+static int load_program(vm_space_t *space, const char *path, int argc,
+                        const char *const argv[], user_start_t *start, const char **error) {
     // Our own copy, because another task could change the file while we read it
     void *file;
     long size = fs_load(path, &file);
-    if (size == FS_ERR_NOT_FOUND) return "no such file";
-    if (size == FS_ERR_IS_DIR)    return "is a directory";
-    if (size == FS_ERR_TOO_BIG)   return "the file is too big";
-    if (size == FS_ERR_CARD)      return "can't read the card";
-    if (size < 0)                 return "not enough memory";
+    if (size < 0)
+        return fail(size, size == ERR_NOT_FOUND || size == ERR_NOT_FOLDER ? "no such file" :
+                          size == ERR_IS_FOLDER ? "is a directory" :
+                          size == ERR_TOO_BIG   ? "the file is too big" :
+                          size == ERR_NAME      ? "the name is too long" :
+                          size == ERR_CARD      ? "can't read the card" : "not enough memory", error);
 
-    const char *error = elf_load(space, file, size, &start->entry);
+    int result = elf_load(space, file, size, &start->entry, error);
     kfree(file);
-    if (error) return error;
+    if (result != 0) return result;
     if (vm_alloc(space, USER_STACK_BASE, USER_STACK_PAGES, VM_DATA) != 0)
-        return "not enough memory";
-    return push_args(space, argc, argv, start);
+        return fail(ERR_NO_MEMORY, "not enough memory", error);
+    return push_args(space, argc, argv, start, error);
 }
 
 int process_create(const char *path, int argc, const char *const argv[], int flags,
@@ -500,24 +505,23 @@ int process_create(const char *path, int argc, const char *const argv[], int fla
         name[n] = file_name[n];
     name[n] = '\0';
 
+    int result;
     do {
         remains_t memory = { vm_create(), fs_files_create(fds) };
-        if (!memory.space) {
-            *error = "too many processes";
-        } else if (!memory.files) {
-            *error = "not enough memory";
-        } else {
-            user_start_t start;
-            *error = load_program(memory.space, path, argc, argv, &start);
-            if (!*error) {
-                int id = create_task(name, 0, &start, memory, flags, error);
-                if (id >= 0) return id;
-            }
-        }
+        user_start_t start;
+        if (!memory.space)
+            result = fail(ERR_TOO_MANY_TASKS, "too many processes", error);
+        else if (!memory.files)
+            result = fail(ERR_NO_MEMORY, "not enough memory", error);
+        else
+            result = load_program(memory.space, path, argc, argv, &start, error);
+        if (result == 0)
+            result = create_task(name, 0, &start, memory, flags, error);
+        if (result >= 0) return result;
         free_remains(&memory);
-        // If a big program has just ended, its memory may be on its way
-    } while (cleaner_wait());
-    return -1;
+        // If a big program has just ended, what it had may be on its way
+    } while ((result == ERR_NO_MEMORY || result == ERR_TOO_MANY_TASKS) && cleaner_wait());
+    return result;
 }
 
 // ---- Switching ----
@@ -780,7 +784,8 @@ int task_kill(unsigned int task_id) {
 
     // Don't kill self (use task_exit for that)
     task_t *task = find_task(task_id);
-    int result = (task && task != get_current_task()) ? kill_locked(task, END_KILLED, &remains) : -1;
+    int result = (task && task != get_current_task()) ? kill_locked(task, END_KILLED, &remains) :
+                 task || task_id == 0 ? ERR_NOT_ALLOWED : ERR_NO_TASK;
     spin_unlock(&scheduler_lock);
     // Before interrupts are on again. After that the caller can be killed itself,
     // and nobody would free this.
@@ -876,7 +881,7 @@ int process_wait(unsigned int id, process_end_t *end, int block) {
                 first = child;
         }
 
-        int result = exists ? 0 : -1;
+        int result = exists ? 0 : ERR_NO_TASK;
         if (first) {
             result = first->id;
             *end = first->end;

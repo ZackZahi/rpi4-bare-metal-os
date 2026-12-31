@@ -9,6 +9,7 @@
 
 #include "elf.h"
 #include "memory.h"
+#include "syscall.h"
 
 // Layout from the ELF specification. e_ is the file header, p_ a segment.
 typedef struct {
@@ -51,6 +52,8 @@ typedef struct {
 // Segments must end before this. The page between them and the stack stays
 // empty, so a stack that grows too big causes a fault.
 #define SEGMENTS_END    (USER_STACK_BASE - PAGE_SIZE)
+
+static const char no_memory[] = "not enough memory";
 
 static void copy_bytes(void *dst, const unsigned char *src, unsigned long size) {
     unsigned char *d = dst;
@@ -98,7 +101,7 @@ static const char *load_segment(vm_space_t *space, const unsigned char *file,
     vm_kind_t kind = (s->p_flags & PF_X) ? VM_CODE :
                      (s->p_flags & PF_W) ? VM_DATA : VM_CONST;
     if (pages > memory_get_free_pages() || vm_alloc(space, start, pages, kind) != 0)
-        return "not enough memory";
+        return no_memory;
 
     // The new pages are zeroed, so what isn't in the file is already right
     vm_copy(space, (void *)s->p_vaddr, 0, file + s->p_offset, s->p_filesz);
@@ -107,8 +110,8 @@ static const char *load_segment(vm_space_t *space, const unsigned char *file,
     return 0;
 }
 
-const char *elf_load(vm_space_t *space, const void *file, unsigned long size,
-                     unsigned long *entry) {
+static const char *load(vm_space_t *space, const void *file, unsigned long size,
+                        unsigned long *entry) {
     const unsigned char *bytes = file;
     elf_header_t header;
     if (size < sizeof(header))
@@ -143,4 +146,10 @@ const char *elf_load(vm_space_t *space, const void *file, unsigned long size,
     space->heap = next_free + PAGE_SIZE;
     *entry = header.e_entry;
     return 0;
+}
+
+int elf_load(vm_space_t *space, const void *file, unsigned long size, unsigned long *entry,
+             const char **error) {
+    *error = load(space, file, size, entry);
+    return !*error ? 0 : *error == no_memory ? ERR_NO_MEMORY : ERR_NOT_PROGRAM;
 }

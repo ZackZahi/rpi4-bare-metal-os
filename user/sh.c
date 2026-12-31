@@ -594,20 +594,12 @@ static int is_script(const char *path) {
     return start[0] == '#' && start[1] == '!';
 }
 
-// spawn() only says that it failed, so find out why
-static void explain_failure(const char *name, const char *path) {
-    int fd = path ? open(path, OPEN_READ) : -1;
-    if (fd < 0) {
+static void explain_failure(const char *name, const char *path, int error) {
+    // The name of a command that doesn't exist, and not the path of a file
+    if (error == ERR_NOT_FOUND && path && !str_equal(name, path))
         print_error("Unknown: %s  (try 'help')\n", name);
-        return;
-    }
-    close(fd);
-    system_info_t info;
-    system_info(&info);
-    if ((unsigned long)list_tasks(0, 0) >= info.max_tasks)
-        print_error("Can't run %s: there are too many tasks (see ps and kill)\n", path);
     else
-        print_error("Can't run %s: it is not a program, or there is not enough memory\n", path);
+        print_error("Can't run %s: %s\n", name, error_text(error));
 }
 
 static void start_program(stage_t *stage, int background) {
@@ -617,7 +609,7 @@ static void start_program(stage_t *stage, int background) {
                               SPAWN_KEYBOARD | SPAWN_JOIN;
     char buf[DIR_PATH_MAX];
     const char *path = program_path(stage->words[0], buf);
-    int id = -1;
+    int id = ERR_NAME;
     if (path && is_script(path)) {
         char *argv[MAX_WORDS + 2];
         argv[0] = "sh";
@@ -628,7 +620,7 @@ static void start_program(stage_t *stage, int background) {
         id = spawn_with(path, stage->words, flags, stage->fds);
     }
     if (id < 0) {
-        explain_failure(stage->words[0], path);
+        explain_failure(stage->words[0], path, id);
         return;
     }
     if (background) {
@@ -717,9 +709,12 @@ static int kill_tasks(char *const ids[]) {
         if (id == getpid()) {
             print_error("kill: %d is this shell (use exit)\n", id);
             result = 1;
+            continue;
+        }
         // 0 is the kernel's own task, and also what isn't a number
-        } else if (id == 0 || kill(id) < 0) {
-            print_error("kill: can't end task %s\n", *ids);
+        int error = id == 0 && !str_equal(*ids, "0") ? ERR_NO_TASK : kill(id);
+        if (error < 0) {
+            print_error("kill: can't end task %s: %s\n", *ids, error_text(error));
             result = 1;
         }
     }
@@ -754,12 +749,17 @@ static int run_builtin(int count, char *args[]) {
         printf("\033[2J\033[H");
     } else if (str_equal(name, "pwd")) {
         char path[DIR_PATH_MAX];
-        if (get_dir(path, sizeof(path)) < 0) return 1;
+        int length = get_dir(path, sizeof(path));
+        if (length < 0) {
+            print_error("pwd: %s\n", error_text(length));
+            return 1;
+        }
         printf("%s\n", path);
     } else if (str_equal(name, "cd")) {
         const char *folder = count > 1 ? args[1] : "/";
-        if (change_dir(folder) != 0) {
-            print_error("cd: %s is not a folder\n", folder);
+        int error = change_dir(folder);
+        if (error) {
+            print_error("cd: can't go to %s: %s\n", folder, error_text(error));
             return 1;
         }
     }
@@ -838,7 +838,7 @@ static int redirect(int *fd, const char *path, int flags) {
     if (!path) return 0;
     int file = open(path, flags);
     if (file < 0) {
-        print_error("sh: can't open %s\n", path);
+        print_error("sh: can't open %s: %s\n", path, error_text(file));
         return -1;
     }
     close_file(*fd);
@@ -853,8 +853,9 @@ static int run_pipeline(int count, int background) {
     for (; started < count; started++) {
         stage_t *stage = &stages[started];
         int ends[2] = { FD_KEYBOARD, FD_OUTPUT };
-        if (started < count - 1 && make_pipe(ends) != 0) {
-            print_error("sh: can't create a pipe\n");
+        int error = started < count - 1 ? make_pipe(ends) : 0;
+        if (error) {
+            print_error("sh: can't create a pipe: %s\n", error_text(error));
             break;
         }
         stage->fds[0] = input;
@@ -957,7 +958,7 @@ int main(int argc, char *argv[]) {
         }
         int fd = open(argv[1], OPEN_READ);
         if (fd < 0) {
-            print_error("sh: can't open %s\n", argv[1]);
+            print_error("sh: can't open %s: %s\n", argv[1], error_text(fd));
             return 1;
         }
         return run_script(fd);

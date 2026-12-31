@@ -12,7 +12,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     if (argc == 2 && (input.fd = open(argv[1], OPEN_READ)) < 0) {
-        print_error("more: can't open %s\n", argv[1]);
+        print_error("more: can't open %s: %s\n", argv[1], error_text(input.fd));
         return 1;
     }
 

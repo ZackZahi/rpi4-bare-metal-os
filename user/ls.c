@@ -19,7 +19,7 @@ int main(int argc, char *argv[]) {
         }
     }
     if (count < 0) {
-        print_error("ls: %s is not a folder\n", path);
+        print_error("ls: can't list %s: %s\n", path, error_text(count));
         return 1;
     }
     for (long i = 0; i < count; i++) {

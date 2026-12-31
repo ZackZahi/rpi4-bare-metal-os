@@ -12,7 +12,8 @@ static void need(const void *p) {
     exit(1);
 }
 
-static int read_all(int fd) {
+// Returns 0, or an error
+static long read_all(int fd) {
     while (1) {
         if (room - used < 4096) {
             room = room ? room * 2 : 16384;
@@ -21,7 +22,7 @@ static int read_all(int fd) {
         }
         // One byte stays free for the '\n' of the last line, if it has none
         long n = read(fd, text + used, room - used - 1);
-        if (n < 0) return -1;
+        if (n < 0) return n;
         if (n == 0) break;
         used += n;
     }
@@ -55,14 +56,16 @@ int main(int argc, char *argv[]) {
     int reverse = argc > 1 && str_equal(argv[1], "-r");
     int first = 1 + reverse;
     int result = 0;
-    if (first == argc && read_all(FD_KEYBOARD) != 0) {
-        print_error("sort: can't read the keyboard in the background\n");
+    long error = first == argc ? read_all(FD_KEYBOARD) : 0;
+    if (error) {
+        print_error("sort: can't read: %s\n", error_text(error));
         return 1;
     }
     for (int i = first; i < argc; i++) {
         int fd = open(argv[i], OPEN_READ);
-        if (fd < 0 || read_all(fd) != 0) {
-            print_error("sort: can't read %s\n", argv[i]);
+        error = fd < 0 ? fd : read_all(fd);
+        if (error) {
+            print_error("sort: can't read %s: %s\n", argv[i], error_text(error));
             result = 1;
         }
         if (fd >= 0) close(fd);

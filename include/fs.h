@@ -7,6 +7,9 @@
 //
 // Any task can call these, except while holding a spinlock such as
 // uart_lock(): a mutex lets one task at a time into the filesystem.
+//
+// Where a function can return an error, that is one of the ERR_... numbers in syscall.h,
+// which are all below 0.
 
 #ifndef FS_H
 #define FS_H
@@ -54,7 +57,7 @@ const char *fs_mount_card(void);
 // the card. It is called when a program ends or closes a file, and once a second.
 void fs_sync(void);
 
-// For the disk_info system call. Returns 0, or -1 if there is no card.
+// For the disk_info system call. Returns 0, or an error.
 int fs_card_space(disk_info_t *info);
 
 // Path resolution: returns node at path, or 0 if not found
@@ -70,12 +73,6 @@ fs_node_t *fs_mkdir(const char *path);          // Create directory
 // Replace a file's content, or create it. The data can be anything, not only
 // text. Returns 0 on failure, and then a file that existed is unchanged.
 fs_node_t *fs_write(const char *path, const void *data, unsigned long size);
-
-#define FS_ERR_NOT_FOUND (-1)
-#define FS_ERR_IS_DIR    (-2)
-#define FS_ERR_NO_MEMORY (-3)
-#define FS_ERR_TOO_BIG   (-4)
-#define FS_ERR_CARD      (-5)
 
 // Copy a whole file into new memory, which the caller has to kfree(). Returns
 // the file's size, or an error. *data is 0 if there is nothing to free.
@@ -121,11 +118,11 @@ fs_files_t *fs_files_create(const int fds[FD_FILES]);
 // scheduler_lock.
 void fs_files_destroy(fs_files_t *files);
 
-// Open a file for the current process. Returns its number, or -1.
+// Open a file for the current process. Returns its number, or an error.
 int fs_open(const char *path, unsigned int flags);
 
 // Create a pipe for the current process. fds gets the number of the end to read
-// from, and then the one to write to. Returns 0, or -1.
+// from, and then the one to write to. Returns 0, or an error.
 int fs_open_pipe(int fds[2]);
 
 void fs_close(fs_file_t *file);
@@ -133,28 +130,28 @@ void fs_close(fs_file_t *file);
 // These two are for files, not for pipes. They move file->offset.
 
 // Read into the current process's memory. Returns the number of bytes, 0 at the end
-// of the file, or -1.
+// of the file, or an error.
 long fs_read_open(fs_file_t *file, unsigned long user_buf, unsigned long size);
 
 // Returns the number of bytes written, which can be less than size if the file gets
-// too big, or -1.
+// too big, or an error.
 long fs_write_open(fs_file_t *file, const void *data, unsigned long size);
 
 // Fill an array of dir_entry_t (syscall.h) in the current process's memory with
 // what is in a folder. Returns how many entries it has, which can be more than
-// max, or -1.
+// max, or an error.
 long fs_list(const char *path, unsigned long user_entries, unsigned long max);
 
-// Delete a file or an empty folder. Returns 0, or -1.
+// Delete a file or an empty folder. Returns 0, or an error.
 int fs_remove(const char *path);
 
-int fs_make_dir(const char *path);              // Returns 0, or -1
+int fs_make_dir(const char *path);              // Returns 0, or an error
 
-// Change the current directory of the current process. Returns 0, or -1.
+// Change the current directory of the current process. Returns 0, or an error.
 int fs_change_dir(const char *path);
 
 // Get the path of the current process's directory. path needs room for FS_PATH_MAX
-// characters. Returns its length, or -1 if it is too long or the directory is gone.
+// characters. Returns its length, ERR_TOO_BIG, or ERR_NOT_FOUND if the directory is gone.
 int fs_current_path(char *path);
 
 #endif // FS_H

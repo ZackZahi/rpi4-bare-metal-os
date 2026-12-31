@@ -15,9 +15,9 @@
 //   broken file gives an error.
 // entry: set to the address of the program's first instruction. This also decides where
 //   the space's heap starts.
-// Returns 0, or what is wrong as text for the user. Then part of the program
-// may already be in the space, so the caller has to destroy it.
-const char *elf_load(vm_space_t *space, const void *file, unsigned long size,
-                     unsigned long *entry);
+// Returns 0, ERR_NO_MEMORY, or ERR_NOT_PROGRAM, and then *error says what is wrong. Part
+// of the program may already be in the space, so the caller has to destroy it.
+int elf_load(vm_space_t *space, const void *file, unsigned long size, unsigned long *entry,
+             const char **error);
 
 #endif // ELF_H

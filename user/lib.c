@@ -13,11 +13,10 @@ typedef struct {
 } line_t;
 
 static void output(int fd, const char *text, unsigned long size) {
-    if (write_all(fd, text, size) == 0 || fd != FD_OUTPUT) return;
-    if (fd_kind(fd) == KIND_FILE) {
-        static const char message[] = "Can't write the output: the file or the memory is full\n";
-        write_all(FD_ERRORS, message, sizeof(message) - 1);
-    }
+    int error = write_all(fd, text, size);
+    if (error == 0 || fd != FD_OUTPUT) return;
+    // If nobody reads the pipe any more, that is normal, as in "cat big.txt | head 3"
+    if (error != ERR_PIPE) print_error("Can't write the output: %s\n", error_text(error));
     exit(1);
 }
 
@@ -107,6 +106,35 @@ void print_error(const char *format, ...) {
     __builtin_va_end(args);
 }
 
+const char *error_text(long error) {
+    static const char *const texts[] = {
+        [-ERR_ARGUMENT]       = "the kernel doesn't know that call or argument",
+        [-ERR_ADDRESS]        = "that is not the program's own memory",
+        [-ERR_NOT_FOUND]      = "there is no such file or folder",
+        [-ERR_EXISTS]         = "it exists already",
+        [-ERR_NOT_FOLDER]     = "that is not a folder",
+        [-ERR_IS_FOLDER]      = "that is a folder",
+        [-ERR_NOT_EMPTY]      = "the folder is not empty",
+        [-ERR_NAME]           = "the name is too long, or has a character that isn't allowed",
+        [-ERR_READ_ONLY]      = "the file is read-only",
+        [-ERR_IN_USE]         = "this program is reading that file",
+        [-ERR_NOT_OPEN]       = "the file isn't open for that",
+        [-ERR_TOO_MANY_FILES] = "this program has too many files open",
+        [-ERR_NO_MEMORY]      = "there is not enough memory",
+        [-ERR_DISK_FULL]      = "the SD card is full",
+        [-ERR_TOO_BIG]        = "that is too big",
+        [-ERR_CARD]           = "there is no SD card, or it can't be used",
+        [-ERR_PIPE]           = "nobody reads the pipe any more",
+        [-ERR_KEYBOARD]       = "a program in the background can't use the keyboard",
+        [-ERR_NOT_PROGRAM]    = "it is not a program that can run here",
+        [-ERR_TOO_MANY_TASKS] = "there are too many tasks (see ps and kill)",
+        [-ERR_NO_TASK]        = "there is no such task",
+        [-ERR_NOT_ALLOWED]    = "that is not allowed",
+    };
+    unsigned long i = -error;       // Huge if error isn't below 0
+    return i > 0 && i < sizeof(texts) / sizeof(texts[0]) ? texts[i] : "unknown error";
+}
+
 unsigned long str_len(const char *s) {
     unsigned long n = 0;
     while (s[n]) n++;
@@ -137,7 +165,7 @@ void *memset(void *p, int value, unsigned long size) {
 int write_all(int fd, const char *data, unsigned long size) {
     while (size > 0) {
         long n = write(fd, data, size);
-        if (n <= 0) return -1;
+        if (n < 0) return n;
         data += n;
         size -= n;
     }
@@ -211,7 +239,7 @@ const char *program_path(const char *name, char *buf) {
 
 int spawn_named(char *const argv[], int flags) {
     char path[DIR_PATH_MAX];
-    return program_path(argv[0], path) ? spawn(path, argv, flags) : -1;
+    return program_path(argv[0], path) ? spawn(path, argv, flags) : ERR_NAME;
 }
 
 const char *end_text(const process_end_t *end, char *buf) {

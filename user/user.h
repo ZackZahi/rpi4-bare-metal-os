@@ -7,6 +7,7 @@
 #include "syscall.h"
 
 // ---- System calls (see syscall.h) ----
+// Below 0, a result is an error. error_text() turns it into text.
 
 static inline long syscall(long number, long a, long b, long c) {
     register long x8 asm("x8") = number;
@@ -121,13 +122,16 @@ void print_text(const char *text, unsigned long size);
 // Unless it is FD_OUTPUT, a write that fails doesn't end the program.
 extern int output_fd, error_fd;
 
+// Describe an error from a system call, such as "there is no such file or folder"
+const char *error_text(long error);
+
 unsigned long str_len(const char *s);
 
 // The two areas must not overlap
 void *memcpy(void *to, const void *from, unsigned long size);
 void *memset(void *p, int value, unsigned long size);
 
-// Write all of it. Returns 0, or -1 if that failed.
+// Write all of it. Returns 0, or an error.
 int write_all(int fd, const char *data, unsigned long size);
 
 // Reads lines from a file, a pipe or the keyboard. Start with { fd } and the rest 0.
@@ -162,7 +166,7 @@ int spawn_named(char *const argv[], int flags);
 #define END_TEXT_MAX 32
 const char *end_text(const process_end_t *end, char *buf);
 
-// Print a table of all tasks. Returns how many there are, or -1.
+// Print a table of all tasks. Returns how many there are, or an error.
 int print_tasks(void);
 
 #endif // USER_H

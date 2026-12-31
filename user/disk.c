@@ -10,8 +10,9 @@ static void show(const char *name, unsigned long bytes) {
 
 int main(void) {
     disk_info_t info;
-    if (disk_info(&info) != 0) {
-        print_error("disk: there is no SD card that I can use\n");
+    int error = disk_info(&info);
+    if (error) {
+        print_error("disk: %s\n", error_text(error));
         return 1;
     }
     printf("SD card, in the folder /sd\n");

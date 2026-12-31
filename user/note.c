@@ -9,7 +9,7 @@ int main(int argc, char *argv[]) {
     }
     int fd = open(argv[1], OPEN_WRITE | OPEN_CREATE | OPEN_APPEND);
     if (fd < 0) {
-        print_error("note: can't open %s\n", argv[1]);
+        print_error("note: can't open %s: %s\n", argv[1], error_text(fd));
         return 1;
     }
 
@@ -23,8 +23,9 @@ int main(int argc, char *argv[]) {
         int length = read_line(&input, line, sizeof(line));
         if (length < 0 || (typed && length == 0)) break;
         line[length] = '\n';        // Instead of the 0 at the end
-        if (write_all(fd, line, length + 1) != 0) {
-            print_error("note: can't write to %s\n", argv[1]);
+        int error = write_all(fd, line, length + 1);
+        if (error) {
+            print_error("note: can't write to %s: %s\n", argv[1], error_text(error));
             return 1;
         }
         count++;

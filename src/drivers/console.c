@@ -69,7 +69,7 @@ long console_read(unsigned long user_buf, unsigned long size) {
     if (used == 0) used = read_line(text);
 
     unsigned long n = used < size ? used : size;
-    if (vm_copy_to_user(user_buf, text, n) != 0) return -1;
+    if (vm_copy_to_user(user_buf, text, n) != 0) return ERR_ADDRESS;
     if (n < used) {
         flags = spin_lock_irqsave(&rest_lock);
         rest.reader = self;

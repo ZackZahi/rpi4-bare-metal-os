@@ -15,7 +15,7 @@ int main(int argc, char *argv[]) {
         char *command[] = { argv[i], 0 };
         ids[i] = spawn_named(command, 0);       // They run in the background
         if (ids[i] < 0)
-            print_error("together: can't start %s\n", argv[i]);
+            print_error("together: can't start %s: %s\n", argv[i], error_text(ids[i]));
     }
 
     int id;

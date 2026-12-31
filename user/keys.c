@@ -14,6 +14,6 @@ int main(void) {
         }
         if (key == 'q') return 0;
     }
-    print_error("keys: can't read the keyboard in the background\n");
+    print_error("keys: %s\n", error_text(key));
     return 1;
 }

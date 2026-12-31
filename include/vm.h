@@ -55,7 +55,7 @@ int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_
 
 // Make the current process's heap this many pages big. The heap starts just after the
 // program and can grow until the stack. New memory is zeroed, and what is cut off
-// is free for others at once. Returns 0, or -1 if there is not enough memory. Then
+// is free for others at once. Returns 0, or ERR_NO_MEMORY. Then
 // the heap has the size it had. The process can be killed while this is busy.
 int vm_resize_heap(vm_space_t *space, unsigned long pages);
 
@@ -76,7 +76,7 @@ void vm_copy(vm_space_t *dst_space, void *dst,
              vm_space_t *src_space, const void *src, unsigned long size);
 
 // For system calls: copy from an address that the current process gave us.
-// Returns 0, or -1 if any of it isn't the process's own memory (then only part
+// Returns 0, or ERR_ADDRESS if any of it isn't the process's own memory (then only part
 // may have been copied).
 int vm_copy_from_user(void *dst, unsigned long user_src, unsigned long size);
 

@@ -184,14 +184,14 @@ int vm_resize_heap(vm_space_t *space, unsigned long pages) {
     }
     if (space->heap > end || pages > (end - space->heap) / PAGE_SIZE ||
         pages - old + KEEP_FREE > memory_get_free_pages())
-        return -1;
+        return ERR_NO_MEMORY;
 
     while (space->heap_pages < pages) {
         // Look again each time: others take memory too, and so do the page tables
         if (memory_get_free_pages() <= KEEP_FREE ||
             vm_alloc(space, space->heap + space->heap_pages * PAGE_SIZE, 1, VM_DATA) != 0) {
             shrink_heap(space, old);
-            return -1;
+            return ERR_NO_MEMORY;
         }
         space->heap_pages++;
     }
@@ -261,17 +261,17 @@ static int copy_user(unsigned long user, unsigned char *kernel, unsigned long si
     vm_space_t *space = get_current_task()->space;
     if (!space || user < PROCESS_BASE || user >= PROCESS_END ||
         size > PROCESS_END - user)
-        return -1;
+        return ERR_ADDRESS;
 
     // Looking up each page ourselves means a missing one is an error here, not
     // a fault in the kernel. The pages can't go away while we copy: only the
     // process itself could change them, and it is waiting for us.
     while (size > 0) {
         unsigned long *entry = find_entry(space, user, 0);
-        if (!entry || !(*entry & PT_VALID)) return -1;
+        if (!entry || !(*entry & PT_VALID)) return ERR_ADDRESS;
         // The kernel uses its own mapping of the page, which is always
         // writable, so the hardware wouldn't stop us
-        if (to_user && (*entry & PT_AP_MASK) != PT_AP_RW_ALL) return -1;
+        if (to_user && (*entry & PT_AP_MASK) != PT_AP_RW_ALL) return ERR_ADDRESS;
 
         unsigned long offset = user & (PAGE_SIZE - 1);
         unsigned char *page = (unsigned char *)entry_target(*entry) + offset;

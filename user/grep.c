@@ -26,7 +26,7 @@ int main(int argc, char *argv[]) {
     for (int i = 2; i < argc; i++) {
         int fd = open(argv[i], OPEN_READ);
         if (fd < 0) {
-            print_error("grep: can't open %s\n", argv[i]);
+            print_error("grep: can't open %s: %s\n", argv[i], error_text(fd));
             continue;
         }
         search(fd, argv[1], argc > 3 ? argv[i] : 0);

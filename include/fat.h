@@ -5,6 +5,9 @@
 //
 // Nothing here locks: fs.c holds its mutex around every call. Everything goes through
 // a cache, and what is written gets to the card with fat_sync().
+//
+// Errors are the numbers in syscall.h. If this says nothing else, it is ERR_CARD: the
+// card can't be read or written, or what is on it is damaged.
 
 #ifndef FAT_H
 #define FAT_H
@@ -36,38 +39,39 @@ typedef struct {
 const char *fat_mount(fat_file_t *root);
 
 // Go through a folder, from *position = 0. Returns 1 if there is an entry, 0 at the
-// end, or -1 on an error.
+// end, or an error.
 int fat_next(fat_file_t *dir, unsigned int *position, fat_entry_t *entry);
 
 // Find a name in a folder. Capitals make no difference. Returns 1, 0 if it isn't
-// there, or -1 on an error.
+// there, or an error.
 int fat_find(fat_file_t *dir, const char *name, fat_entry_t *entry);
 
-// Add an empty file or folder. Returns 0, or -1: the name can't be used or exists,
-// the card is full or broken.
+// Add an empty file or folder. Returns 0, ERR_NAME, ERR_EXISTS, ERR_DISK_FULL or
+// ERR_CARD.
 int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry);
 
 // Delete the entry of a file or an empty folder from the folder that it is in. Its
-// content is still there until fat_free(). Returns 0, or -1.
+// content is still there until fat_free(). Returns 0, or an error.
 int fat_remove(fat_file_t *dir, fat_file_t *file);
 
 // Make the content free for others, once nobody uses the deleted file any more. first,
 // size: from its fat_file_t.
 void fat_free(unsigned int first, unsigned int size);
 
-int fat_truncate(fat_file_t *file);     // Make it empty. Returns 0, or -1.
+int fat_truncate(fat_file_t *file);     // Make it empty. Returns 0, or an error.
 
 // Get the content at an offset, which must be before the end of the file. *data
 // points into the cache, until the next call here. wanted: how much the caller will
-// read from there. Returns how many bytes *data has, or -1.
+// read from there. Returns how many bytes *data has, or an error.
 long fat_read(fat_file_t *file, unsigned int offset, unsigned long wanted,
               const unsigned char **data);
 
 // Write at an offset, at most at the end of the file. If data is 0, write zeroes.
-// Returns the number of bytes, less than size if the card is full, or -1.
+// Returns the number of bytes, less than size if it could only write a part, or
+// ERR_DISK_FULL or ERR_CARD.
 long fat_write(fat_file_t *file, unsigned int offset, const void *data, unsigned long size);
 
-// Write to the card what is only in the cache. Returns 0, or -1.
+// Write to the card what is only in the cache. Returns 0, or an error.
 int fat_sync(void);
 int fat_needs_sync(void);
 

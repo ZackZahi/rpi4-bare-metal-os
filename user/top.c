@@ -3,8 +3,9 @@
 #include "user.h"
 
 int main(void) {
-    if (try_key() < 0) {
-        print_error("top: needs the keyboard, so it can't run in the background\n");
+    int key = try_key();
+    if (key < 0) {
+        print_error("top: %s\n", error_text(key));
         return 1;
     }
 

@@ -67,15 +67,21 @@ static void sys_exit(int code) {
     process_exit(END_EXIT, code);
 }
 
-// Copy text, with the 0 at the end. Returns its size, or -1 if it doesn't fit in
-// max bytes or isn't all in the program's memory.
+// Copy text, with the 0 at the end. Returns its size, ERR_TOO_BIG if it
+// doesn't fit in max bytes, or ERR_ADDRESS if it isn't all in the program's memory.
 static long copy_text(char *dst, unsigned long user_text, unsigned long max) {
     // Byte by byte, because the memory after the text may not be the program's
     for (unsigned long i = 0; i < max; i++) {
-        if (vm_copy_from_user(&dst[i], user_text + i, 1) != 0) return -1;
+        if (vm_copy_from_user(&dst[i], user_text + i, 1) != 0) return ERR_ADDRESS;
         if (dst[i] == '\0') return i + 1;
     }
-    return -1;
+    return ERR_TOO_BIG;
+}
+
+// Copy a path. path needs room for FS_PATH_MAX characters. Returns 0, or an error.
+static long copy_path(char *path, unsigned long user_path) {
+    long size = copy_text(path, user_path, FS_PATH_MAX);
+    return size >= 0 ? 0 : size == ERR_TOO_BIG ? ERR_NAME : size;
 }
 
 // The file that a program means by fd. 0 if it has none with that number, or if that
@@ -86,18 +92,19 @@ static fs_file_t *get_file(unsigned long fd) {
 
 static long sys_kind(unsigned long fd) {
     fs_file_t *file = get_file(fd);
-    if (!file) return fd < FD_FILES ? KIND_SERIAL : -1;
+    if (!file) return fd < FD_FILES ? KIND_SERIAL : ERR_NOT_OPEN;
     return file->pipe ? KIND_PIPE : KIND_FILE;
 }
 
 static long sys_open(unsigned long user_path, unsigned long flags) {
     if (flags & ~(OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE | OPEN_APPEND))
-        return -1;
-    if (!(flags & (OPEN_READ | OPEN_WRITE))) return -1;
-    if (!(flags & OPEN_WRITE) && (flags & ~OPEN_READ)) return -1;
+        return ERR_ARGUMENT;
+    if (!(flags & (OPEN_READ | OPEN_WRITE))) return ERR_ARGUMENT;
+    if (!(flags & OPEN_WRITE) && (flags & ~OPEN_READ)) return ERR_ARGUMENT;
 
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
 
     return fs_open(path, flags);
 }
@@ -105,14 +112,16 @@ static long sys_open(unsigned long user_path, unsigned long flags) {
 static long sys_pipe(unsigned long user_fds) {
     // Try the address first, so there is nothing to undo later
     int fds[2] = { 0, 0 };
-    if (vm_copy_to_user(user_fds, fds, sizeof(fds)) != 0) return -1;
-    if (fs_open_pipe(fds) != 0) return -1;
+    if (vm_copy_to_user(user_fds, fds, sizeof(fds)) != 0) return ERR_ADDRESS;
+    int error = fs_open_pipe(fds);
+    if (error) return error;
     return vm_copy_to_user(user_fds, fds, sizeof(fds));
 }
 
 static long sys_close(unsigned long fd) {
     fs_file_t *file = get_file(fd);
-    if (!file || fd < FD_FILES) return -1;
+    if (fd < FD_FILES) return ERR_NOT_ALLOWED;
+    if (!file) return ERR_NOT_OPEN;
     // First, or it would be closed twice if we are killed in between
     unsigned long flags = irq_save();
     get_current_task()->files->file[fd] = 0;
@@ -125,14 +134,14 @@ static long sys_close(unsigned long fd) {
 static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
     fs_file_t *file = get_file(fd);
     if (!file && fd == FD_KEYBOARD)
-        return task_is_foreground() ? console_read(buf, size) : -1;
-    if (!file || !(file->flags & OPEN_READ)) return -1;
+        return task_is_foreground() ? console_read(buf, size) : ERR_KEYBOARD;
+    if (!file || !(file->flags & OPEN_READ)) return ERR_NOT_OPEN;
     if (size == 0) return 0;
     if (!file->pipe) return fs_read_open(file, buf, size);
 
     char piece[PIPE_PIECE];
     long n = pipe_read(file->pipe, piece, size < sizeof(piece) ? size : sizeof(piece));
-    return vm_copy_to_user(buf, piece, n) == 0 ? n : -1;
+    return vm_copy_to_user(buf, piece, n) == 0 ? n : ERR_ADDRESS;
 }
 
 static void print_piece(const char *piece, unsigned long n) {
@@ -146,7 +155,8 @@ static void print_piece(const char *piece, unsigned long n) {
 
 static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
     fs_file_t *file = get_file(fd);
-    if (file ? !(file->flags & OPEN_WRITE) : fd != FD_OUTPUT && fd != FD_ERRORS) return -1;
+    if (file ? !(file->flags & OPEN_WRITE) : fd != FD_OUTPUT && fd != FD_ERRORS)
+        return ERR_NOT_OPEN;
 
     // Small pieces for the serial port, because interrupts are off while
     // uart_lock() is held. A piece is printed whole, so a short line can't get
@@ -157,33 +167,30 @@ static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
     while (done < size) {
         unsigned long n = size - done;
         if (n > max) n = max;
-        if (vm_copy_from_user(piece, buf + done, n) != 0)
-            return done ? (long)done : -1;
-
-        if (file && file->pipe) {
-            if (pipe_write(file->pipe, piece, n) != 0) return done ? (long)done : -1;
-        } else if (file) {
-            long written = fs_write_open(file, piece, n);
-            if (written < 0) return done ? (long)done : -1;
-            n = written;
-        } else {
-            print_piece(piece, n);
+        long result = vm_copy_from_user(piece, buf + done, n);
+        if (result == 0) {
+            if (!file)           print_piece(piece, n);
+            else if (file->pipe) result = pipe_write(file->pipe, piece, n);
+            else                 result = fs_write_open(file, piece, n);
         }
-        done += n;
+        // If a part was written, that is the result. The next call will give the error.
+        if (result < 0) return done ? (long)done : result;
+        done += result > 0 ? (unsigned long)result : n;
     }
     return done;
 }
 
 // Copy the arguments for a new program into buffer, which has PROCESS_ARGS_MAX
-// bytes: first the pointers, then the text. Returns argc, or -1.
+// bytes: first the pointers, then the text. Returns argc, or an error.
 static int copy_args(char *buffer, unsigned long user_argv) {
     unsigned long *pointers = (unsigned long *)buffer;
     unsigned long max = PROCESS_ARGS_MAX / sizeof(*pointers);
     unsigned long argc = 0;
     while (1) {
-        if (argc == max || vm_copy_from_user(&pointers[argc], user_argv + argc * sizeof(*pointers),
-                                             sizeof(*pointers)) != 0)
-            return -1;
+        if (argc == max) return ERR_TOO_BIG;
+        if (vm_copy_from_user(&pointers[argc], user_argv + argc * sizeof(*pointers),
+                              sizeof(*pointers)) != 0)
+            return ERR_ADDRESS;
         if (pointers[argc] == 0) break;
         argc++;
     }
@@ -191,7 +198,7 @@ static int copy_args(char *buffer, unsigned long user_argv) {
     unsigned long used = (argc + 1) * sizeof(*pointers);
     for (unsigned long i = 0; i < argc; i++) {
         long size = copy_text(buffer + used, pointers[i], PROCESS_ARGS_MAX - used);
-        if (size < 0) return -1;
+        if (size < 0) return size;
         pointers[i] = (unsigned long)(buffer + used);   // Was the program's address
         used += size;
     }
@@ -205,24 +212,26 @@ static mutex_t spawn_mutex = MUTEX_INIT;
 
 static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned long flags,
                       unsigned long user_fds) {
-    if (flags & ~(SPAWN_KEYBOARD | SPAWN_SURVIVE | SPAWN_FILES | SPAWN_JOIN)) return -1;
-    if ((flags & (SPAWN_SURVIVE | SPAWN_JOIN)) && !(flags & SPAWN_KEYBOARD)) return -1;
+    if (flags & ~(SPAWN_KEYBOARD | SPAWN_SURVIVE | SPAWN_FILES | SPAWN_JOIN)) return ERR_ARGUMENT;
+    if ((flags & (SPAWN_SURVIVE | SPAWN_JOIN)) && !(flags & SPAWN_KEYBOARD)) return ERR_ARGUMENT;
     int fds[FD_FILES] = { FD_KEYBOARD, FD_OUTPUT, FD_ERRORS };
     if (flags & SPAWN_FILES) {
-        if (vm_copy_from_user(fds, user_fds, sizeof(fds)) != 0) return -1;
+        if (vm_copy_from_user(fds, user_fds, sizeof(fds)) != 0) return ERR_ADDRESS;
         for (int i = 0; i < FD_FILES; i++)
-            if (fds[i] < 0 || sys_kind(fds[i]) < 0) return -1;
+            if (fds[i] < 0 || sys_kind(fds[i]) < 0) return ERR_NOT_OPEN;
     }
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
 
-    long id = -1;
     mutex_lock(&spawn_mutex);
     char *args = kmalloc(PROCESS_ARGS_MAX);
-    int argc = args ? copy_args(args, user_argv) : -1;
-    if (argc > 0) {
-        const char *error;      // The program only hears that it failed
-        id = process_create(path, argc, (const char *const *)args, flags, fds, &error);
+    long id = args ? copy_args(args, user_argv) : ERR_NO_MEMORY;
+    if (id == 0) {
+        id = ERR_ARGUMENT;      // There must be a name
+    } else if (id > 0) {
+        const char *text;       // The program only gets the number
+        id = process_create(path, id, (const char *const *)args, flags, fds, &text);
     }
     kfree(args);
     mutex_unlock(&spawn_mutex);
@@ -230,10 +239,10 @@ static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned
 }
 
 static long sys_wait(unsigned long id, unsigned long user_end, unsigned long flags) {
-    if (flags & ~WAIT_NOTHING) return -1;
+    if (flags & ~WAIT_NOTHING) return ERR_ARGUMENT;
     // Try the address first: after waiting, the result can't be asked for again
     process_end_t end = { 0, 0 };
-    if (vm_copy_to_user(user_end, &end, sizeof(end)) != 0) return -1;
+    if (vm_copy_to_user(user_end, &end, sizeof(end)) != 0) return ERR_ADDRESS;
 
     int result = process_wait(id, &end, !(flags & WAIT_NOTHING));
     if (result > 0) vm_copy_to_user(user_end, &end, sizeof(end));
@@ -242,33 +251,38 @@ static long sys_wait(unsigned long id, unsigned long user_end, unsigned long fla
 
 static long sys_list(unsigned long user_path, unsigned long user_entries, unsigned long max) {
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
     return fs_list(path, user_entries, max);
 }
 
 static long sys_remove(unsigned long user_path) {
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
     return fs_remove(path);
 }
 
 static long sys_make_dir(unsigned long user_path) {
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
     return fs_make_dir(path);
 }
 
 static long sys_change_dir(unsigned long user_path) {
     char path[FS_PATH_MAX];
-    if (copy_text(path, user_path, sizeof(path)) < 0) return -1;
+    long error = copy_path(path, user_path);
+    if (error) return error;
     return fs_change_dir(path);
 }
 
 static long sys_get_dir(unsigned long buf, unsigned long size) {
     char path[FS_PATH_MAX];
     long length = fs_current_path(path);
-    if (length < 0 || (unsigned long)length >= size) return -1;
-    return vm_copy_to_user(buf, path, length + 1) == 0 ? length : -1;
+    if (length < 0) return length;
+    if ((unsigned long)length >= size) return ERR_TOO_BIG;
+    return vm_copy_to_user(buf, path, length + 1) == 0 ? length : ERR_ADDRESS;
 }
 
 static long sys_list_tasks(unsigned long user_tasks, unsigned long max) {
@@ -276,24 +290,26 @@ static long sys_list_tasks(unsigned long user_tasks, unsigned long max) {
     unsigned long count = task_list(tasks);
     unsigned long n = count < max ? count : max;
     // With max = 0 the program only wants the number, and gives no address
-    if (n > 0 && vm_copy_to_user(user_tasks, tasks, n * sizeof(tasks[0])) != 0) return -1;
+    if (n > 0 && vm_copy_to_user(user_tasks, tasks, n * sizeof(tasks[0])) != 0)
+        return ERR_ADDRESS;
     return count;
 }
 
 static long sys_kill(unsigned long id) {
     // An ID has 32 bits. Without this, the rest would be ignored.
-    if (id > 0xFFFFFFFF) return -1;
+    if (id > 0xFFFFFFFF) return ERR_NO_TASK;
     return task_kill(id);
 }
 
 static long sys_catch_ctrl_c(unsigned long on) {
-    if (on > 1) return -1;
+    if (on > 1) return ERR_ARGUMENT;
     process_catch_ctrl_c(on);
     return 0;
 }
 
 static long sys_read_key(unsigned long flags) {
-    if ((flags & ~KEY_NOWAIT) || !task_is_foreground()) return -1;
+    if (flags & ~KEY_NOWAIT) return ERR_ARGUMENT;
+    if (!task_is_foreground()) return ERR_KEYBOARD;
     if (!(flags & KEY_NOWAIT)) return uart_getc();
     int key = uart_getc_nonblock();
     return key < 0 ? KEY_NONE : key;
@@ -301,10 +317,10 @@ static long sys_read_key(unsigned long flags) {
 
 static long sys_heap(unsigned long size) {
     vm_space_t *space = get_current_task()->space;
-    if (size > PROCESS_END - PROCESS_BASE) return -1;
+    if (size > PROCESS_END - PROCESS_BASE) return ERR_NO_MEMORY;
     // If a big program has just ended, its memory may be on its way
     while (vm_resize_heap(space, (size + PAGE_SIZE - 1) / PAGE_SIZE) != 0)
-        if (!cleaner_wait()) return -1;
+        if (!cleaner_wait()) return ERR_NO_MEMORY;
     return space->heap;
 }
 
@@ -329,7 +345,8 @@ static long sys_info(unsigned long user_info) {
 
 static long sys_disk(unsigned long user_info) {
     disk_info_t info;
-    if (fs_card_space(&info) != 0) return -1;
+    int error = fs_card_space(&info);
+    if (error) return error;
     return vm_copy_to_user(user_info, &info, sizeof(info));
 }
 
@@ -360,7 +377,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_KIND:   return sys_kind(a);
         case SYS_DISK:   return sys_disk(a);
         case SYS_HEAP:   return sys_heap(a);
-        default:         return -1;
+        default:         return ERR_ARGUMENT;
     }
 }
 

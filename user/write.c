@@ -13,7 +13,7 @@ int main(int argc, char *argv[]) {
     // text stays until then, in case they press Ctrl+C.
     int fd = open(argv[1], OPEN_WRITE | OPEN_CREATE);
     if (fd < 0) {
-        print_error("write: can't write to %s\n", argv[1]);
+        print_error("write: can't write to %s: %s\n", argv[1], error_text(fd));
         return 1;
     }
     close(fd);
@@ -26,7 +26,7 @@ int main(int argc, char *argv[]) {
         if (typed && (size == 0 || text[size - 1] == '\n')) printf("> ");
         long n = read(FD_KEYBOARD, text + size, MAX_TEXT - size);
         if (n < 0) {
-            print_error("write: can't read the keyboard in the background\n");
+            print_error("write: can't read: %s\n", error_text(n));
             return 1;
         }
         if (n == 0) break;
@@ -36,8 +36,9 @@ int main(int argc, char *argv[]) {
     if (size == MAX_TEXT) printf("That is the most that fits, %d bytes.\n", MAX_TEXT);
 
     fd = open(argv[1], OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE);
-    if (fd < 0 || write_all(fd, text, size) != 0) {
-        print_error("write: can't write to %s\n", argv[1]);
+    int error = fd < 0 ? fd : write_all(fd, text, size);
+    if (error) {
+        print_error("write: can't write to %s: %s\n", argv[1], error_text(error));
         return 1;
     }
     printf("Wrote %d bytes to %s\n", (int)size, argv[1]);

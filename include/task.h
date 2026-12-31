@@ -76,7 +76,7 @@ void task_create(void (*entry_point)(void), const char *name);
 // flags: SPAWN_... from syscall.h. If the kernel's own task uses SPAWN_KEYBOARD, it
 //   must then call process_wait_foreground().
 // fds: which files it gets, as for fs_files_create().
-// Returns the task's ID, or -1 on failure, and then *error says why.
+// Returns the task's ID, or ERR_... (syscall.h), and then *error says why.
 //
 // A caller that can be killed must hold a mutex, or what is allocated here would
 // be lost: with a mutex locked, a task only dies once it unlocks it.
@@ -86,8 +86,8 @@ int process_create(const char *path, int argc, const char *const argv[], int fla
 #define PROCESS_ARGS_MAX 4096   // Bytes for the arguments, with 8 for each pointer
 
 // For the wait system call. id: a child of the current process, or WAIT_ANY.
-// Returns the child's ID, 0 if block is 0 and it hasn't ended, or -1 if there is
-// no such child. A child can only be waited for once.
+// Returns the child's ID, 0 if block is 0 and it hasn't ended, or ERR_NO_TASK if
+// there is no such child. A child can only be waited for once.
 int process_wait(unsigned int id, process_end_t *end, int block);
 
 // End the current process. Doesn't return.
@@ -120,8 +120,8 @@ void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
 void task_exit(void);
 
-// Kill task by ID. Returns 0 = killed, -1 = not found, or 1 = it holds a mutex
-// and will die as soon as it unlocks it.
+// Kill task by ID. Returns 0 = killed, 1 = it holds a mutex and will die as
+// soon as it unlocks it, ERR_NO_TASK, or ERR_NOT_ALLOWED: the kernel's own or the caller.
 int task_kill(unsigned int task_id);
 
 // Called from irq_handler_c. quantum_over: the current task's turn has ended.

@@ -5,54 +5,81 @@
 // and jumps to the kernel's exception vector. The result comes back in x0, and
 // every other register is unchanged.
 //
+// A result below 0 means that the call failed, and is one of the ERR_... numbers below.
+//
 // Shared by the kernel, the user programs and assembly files.
 
 #ifndef SYSCALL_H
 #define SYSCALL_H
 
 #define SYS_EXIT    0   // exit(code): end this process. Doesn't return.
-#define SYS_WRITE   1   // write(fd, buf, size): returns bytes written, or -1
+#define SYS_WRITE   1   // write(fd, buf, size): returns bytes written. If it can't write all of it,
+                        //   that is less than size, and the next call says why.
 #define SYS_SLEEP   2   // sleep(ms)
 #define SYS_GETPID  3   // getpid(): returns this process's task ID
 #define SYS_YIELD   4   // yield(): let another task run
-#define SYS_OPEN    5   // open(path, flags): returns a number for the file, or -1
-#define SYS_CLOSE   6   // close(fd): returns 0, or -1
-#define SYS_READ    7   // read(fd, buf, size): returns bytes read, 0 at the end, or -1
-#define SYS_READKEY 8   // read_key(), try_key(): one key, without echo. Returns it, or -1.
+#define SYS_OPEN    5   // open(path, flags): returns a number for the file
+#define SYS_CLOSE   6   // close(fd): returns 0
+#define SYS_READ    7   // read(fd, buf, size): returns bytes read, or 0 at the end
+#define SYS_READKEY 8   // read_key(), try_key(): one key, without echo. Returns it.
                         //   Waits for it, unless the argument is KEY_NOWAIT.
-#define SYS_SPAWN   9   // spawn(path, argv, flags): starts a program. Returns its task ID, or -1.
+#define SYS_SPAWN   9   // spawn(path, argv, flags): starts a program. Returns its task ID.
                         //   spawn_with(path, argv, flags, fds): the same, with SPAWN_FILES.
 #define SYS_WAIT    10  // wait(id, end, flags): waits until a program we started has ended.
-                        //   Returns its ID, or -1 if there is no such program. If we lent
-                        //   it the keyboard, we have that back then.
+                        //   Returns its ID. If we lent it the keyboard, we have that
+                        //   back then.
 #define SYS_LIST    11  // list_dir(path, entries, max): fills in up to max entries. Returns
-                        //   how many there are in the folder, or -1.
-#define SYS_REMOVE  12  // remove(path): deletes a file or an empty folder. Returns 0, or -1.
-#define SYS_MAKEDIR 13  // make_dir(path): creates a folder. Returns 0, or -1.
+                        //   how many there are in the folder.
+#define SYS_REMOVE  12  // remove(path): deletes a file or an empty folder. Returns 0.
+#define SYS_MAKEDIR 13  // make_dir(path): creates a folder. Returns 0.
 #define SYS_CHDIR   14  // change_dir(path): changes this process's current folder, where
-                        //   relative paths start. Returns 0, or -1.
+                        //   relative paths start. Returns 0.
 #define SYS_GETDIR  15  // get_dir(buf, size): the path of the current folder. Returns its
-                        //   length, or -1 if it doesn't fit or the folder was deleted.
+                        //   length. ERR_NOT_FOUND if the folder was deleted.
 #define SYS_TASKS   16  // list_tasks(tasks, max): fills in up to max entries. Returns how
-                        //   many tasks there are, or -1.
+                        //   many tasks there are.
 #define SYS_KILL    17  // kill(id): ends a task. Returns 0, 1 if it is busy in the kernel
-                        //   and will end when that is done, or -1 if there is no such
-                        //   task, or it is the kernel's own or this process itself.
+                        //   and will end when that is done. Not for the kernel's own task
+                        //   or this process itself.
 #define SYS_CATCH   18  // catch_ctrl_c(on): with on = 1, Ctrl+C no longer stops this
                         //   process while it has the keyboard itself. It is a key then.
-                        //   0 turns that off. Returns 0, or -1.
-#define SYS_INFO    19  // system_info(info): fills in a system_info_t. Returns 0, or -1.
+                        //   0 turns that off. Returns 0.
+#define SYS_INFO    19  // system_info(info): fills in a system_info_t. Returns 0.
 #define SYS_PIPE    20  // make_pipe(fds): what is written to fds[1] can be read from fds[0].
                         //   Reading gives 0 once everyone has closed fds[1]. Writing
-                        //   gives -1 once everyone has closed fds[0]. Returns 0, or -1.
-#define SYS_KIND    21  // fd_kind(fd): returns KIND_..., or -1 if it isn't open
+                        //   gives ERR_PIPE once everyone has closed fds[0]. Returns 0.
+#define SYS_KIND    21  // fd_kind(fd): returns KIND_...
 #define SYS_DISK    22  // disk_info(info): fills in a disk_info_t about the SD card, the
-                        //   folder /sd. Returns 0, or -1 if there is no card.
+                        //   folder /sd. Returns 0.
 #define SYS_HEAP    23  // resize_heap(size): the heap is memory of this process that starts empty
                         //   and can grow and shrink at its end. This makes it size bytes big,
                         //   rounded up to whole pages. New memory is zeroed. Returns the address
-                        //   where it starts, which never changes, or -1 if there is not enough
-                        //   memory. For programs, malloc() does this.
+                        //   where it starts, which never changes. For programs, malloc() does
+                        //   this.
+
+// What went wrong. error_text() in user/lib.c has a text for each.
+#define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
+#define ERR_ADDRESS         (-2)    // An address that isn't the process's own memory
+#define ERR_NOT_FOUND       (-3)    // No such file or folder
+#define ERR_EXISTS          (-4)
+#define ERR_NOT_FOLDER      (-5)    // Something that must be a folder is a file
+#define ERR_IS_FOLDER       (-6)    // Something that must be a file is a folder
+#define ERR_NOT_EMPTY       (-7)    // The folder still has something in it
+#define ERR_NAME            (-8)    // Too long, or a character that isn't allowed
+#define ERR_READ_ONLY       (-9)    // The file on the SD card is marked as read-only
+#define ERR_IN_USE          (-10)   // Can't empty a file that this process has open to read
+#define ERR_NOT_OPEN        (-11)   // No open file with this number, or not open for this
+#define ERR_TOO_MANY_FILES  (-12)   // This process can't open any more
+#define ERR_NO_MEMORY       (-13)
+#define ERR_DISK_FULL       (-14)
+#define ERR_TOO_BIG         (-15)   // The file, or what has to fit somewhere
+#define ERR_CARD            (-16)   // There is no SD card, or reading or writing it failed
+#define ERR_PIPE            (-17)   // Nobody reads from this pipe any more
+#define ERR_KEYBOARD        (-18)   // The process is in the background
+#define ERR_NOT_PROGRAM     (-19)   // Not a file that spawn() can start
+#define ERR_TOO_MANY_TASKS  (-20)   // In total, or that this process didn't wait for
+#define ERR_NO_TASK         (-21)   // No such task, or for wait(): not one that we started
+#define ERR_NOT_ALLOWED     (-22)   // Such as ending the kernel's own task
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops

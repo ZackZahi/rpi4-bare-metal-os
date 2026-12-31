@@ -9,8 +9,9 @@ int main(int argc, char *argv[]) {
     }
     int result = 0;
     for (int i = 1; i < argc; i++) {
-        if (remove(argv[i]) != 0) {
-            print_error("rm: can't delete %s (not there, or a folder that isn't empty)\n", argv[i]);
+        int error = remove(argv[i]);
+        if (error) {
+            print_error("rm: can't delete %s: %s\n", argv[i], error_text(error));
             result = 1;
         }
     }
