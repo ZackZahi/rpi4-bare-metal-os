@@ -1,43 +1,72 @@
 // memory.c - Physical page allocator and kmalloc/kfree
 //
-// Layout:
-//   0x00080000 - ~0x000A4000  : Kernel + BSS + stack
-//   0x00100000 - 0x00100800   : Bitmap (2KB)
-//   0x00101000+               : Free pages (heap + allocatable)
+// The bitmap has one bit for every 4KB from address 0 to the end of RAM. It is 1 if
+// the page is in use, or isn't ours to hand out: the kernel, programs.tar, and the
+// holes where there is no RAM. See memory.h for the layout.
 
 #include "memory.h"
+#include "mailbox.h"
+#include "tar.h"
 #include "uart.h"
 #include "smp.h"
 
-#define MANAGED_SIZE    (64UL * 1024 * 1024)
-#define MANAGED_PAGES   (MANAGED_SIZE / PAGE_SIZE)
-#define BITMAP_SIZE     (MANAGED_PAGES / 8)
+#define MB              (1024UL * 1024)
+#define GB              (1024 * MB)
 
-// Place bitmap at 1MB — safely above kernel region
-#define BITMAP_ADDR     0x100000UL
+// Between this and 4GB there are devices, on every Pi 4
+#define DEVICES_START   0xFC000000UL
+
+// What we use if the firmware doesn't tell how much there is
+#define RAM_UNKNOWN     (64 * MB)
+
+extern char __stack_top[];      // End of the kernel (linker.ld)
 
 // Protects the bitmap, the heap and the free list
 static spinlock_t memory_lock = SPINLOCK_INIT;
 
-static unsigned char *page_bitmap = (unsigned char *)BITMAP_ADDR;
+// RAM, from low to high addresses
+#define MAX_RANGES      3
+static memory_range_t ranges[MAX_RANGES];
+static int range_count = 0;
 
-static unsigned long first_free_page = 0;
-static unsigned long total_pages = MANAGED_PAGES;
+static unsigned long *page_bitmap = 0;
+#define WORD_BITS       64
+
+static unsigned long first_page = 0;    // The first that isn't the kernel's
+static unsigned long end_page = 0;      // Just after the last
+static unsigned long total_pages = 0;   // Without the holes
 static unsigned long used_pages = 0;
 
-static inline void bitmap_set(unsigned long local) {
-    if (local < MANAGED_PAGES)
-        page_bitmap[local / 8] |= (1 << (local % 8));
+// There is no free page before this one. Without it, each search would go through
+// everything that is in use, and that can be GBs.
+static unsigned long search_start = 0;
+
+static inline void bitmap_set(unsigned long page) {
+    page_bitmap[page / WORD_BITS] |= 1UL << (page % WORD_BITS);
 }
 
-static inline void bitmap_clear(unsigned long local) {
-    if (local < MANAGED_PAGES)
-        page_bitmap[local / 8] &= ~(1 << (local % 8));
+static inline void bitmap_clear(unsigned long page) {
+    page_bitmap[page / WORD_BITS] &= ~(1UL << (page % WORD_BITS));
 }
 
-static inline int bitmap_test(unsigned long local) {
-    if (local >= MANAGED_PAGES) return 1;
-    return (page_bitmap[local / 8] >> (local % 8)) & 1;
+static inline int bitmap_test(unsigned long page) {
+    return (page_bitmap[page / WORD_BITS] >> (page % WORD_BITS)) & 1;
+}
+
+// The first page from `page` on that is in use (used = 1) or free (used = 0).
+// Returns `end` if there is none before that. Looks at 64 pages at a time.
+static unsigned long bitmap_find(unsigned long page, unsigned long end, int used) {
+    while (page < end) {
+        unsigned long word = page_bitmap[page / WORD_BITS];
+        if (!used) word = ~word;
+        word >>= page % WORD_BITS;
+        if (word) {
+            page += __builtin_ctzl(word);
+            return page < end ? page : end;
+        }
+        page += WORD_BITS - page % WORD_BITS;
+    }
+    return end;
 }
 
 typedef struct block_header {
@@ -58,48 +87,107 @@ static unsigned char *heap_end = 0;
 static unsigned char *heap_brk = 0;
 static block_header_t *free_list = 0;
 
+// ---- How much RAM is there? ----
+
+static void add_range(unsigned long start, unsigned long end) {
+    if (start >= end) return;
+    // See if it is really there: the last page has to remember something
+    volatile unsigned long *test = (volatile unsigned long *)(end - PAGE_SIZE);
+    unsigned long before = *test;
+    *test = 0x5AFE5AFE12345678UL;
+    asm volatile("dsb sy");
+    int works = *test == 0x5AFE5AFE12345678UL;
+    *test = before;
+    if (!works) {
+        uart_puts("  ERROR: no RAM before ");
+        uart_put_hex(end);
+        uart_puts("\n");
+        return;
+    }
+    ranges[range_count].start = start;
+    ranges[range_count].end = end;
+    range_count++;
+}
+
+static void find_ram(void) {
+    // In the first GB, the graphics processor has a part. The firmware says what is ours.
+    unsigned int memory[2] = { 0, 0 };
+    unsigned long low_end = 0;
+    if (mailbox_ask(MAILBOX_ARM_MEMORY, memory, 2) == 0 && memory[0] == 0)
+        low_end = memory[1] & ~(PAGE_SIZE - 1UL);
+    if (low_end > GB) low_end = GB;
+    if (low_end < RAM_UNKNOWN) {
+        uart_puts("  The firmware doesn't tell how much RAM there is\n");
+        add_range(0, RAM_UNKNOWN);
+        return;
+    }
+    add_range(0, low_end);
+
+    // It never mentions the rest. But the board's revision number has the total:
+    // bits 20-22 are 0 for 256MB, 1 for 512MB and so on. Bit 23 is set if it has them.
+    unsigned int revision = 0;
+    if (mailbox_ask(MAILBOX_BOARD_REVISION, &revision, 1) != 0 || !(revision & (1u << 23)))
+        return;
+    unsigned long size = (256 * MB) << ((revision >> 20) & 7);
+    if (size > 8 * GB) return;      // No Pi 4 has that
+    add_range(GB, size < DEVICES_START ? size : DEVICES_START);
+    add_range(4 * GB, size);
+}
+
+const memory_range_t *memory_get_range(int index) {
+    return index >= 0 && index < range_count ? &ranges[index] : 0;
+}
+
+// ---- Page allocator ----
+
+static int is_programs_tar(unsigned long page) {
+    return page >= PROGRAMS_TAR_ADDR / PAGE_SIZE &&
+           page < (PROGRAMS_TAR_ADDR + PROGRAMS_TAR_MAX) / PAGE_SIZE;
+}
+
+// Is this a page that we hand out?
+static int is_ours(unsigned long page) {
+    if (page < first_page || is_programs_tar(page)) return 0;
+    for (int i = 0; i < range_count; i++)
+        if (page >= ranges[i].start / PAGE_SIZE && page < ranges[i].end / PAGE_SIZE) return 1;
+    return 0;
+}
+
 void memory_init(void) {
-    // Pages start after bitmap, page-aligned
-    unsigned long pages_start = (BITMAP_ADDR + BITMAP_SIZE + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    first_free_page = pages_start / PAGE_SIZE;
+    find_ram();
+    if (range_count == 0) return;
+    end_page = ranges[range_count - 1].end / PAGE_SIZE;
 
-    // Quick test: can we write to the bitmap region?
-    volatile unsigned char *test = (volatile unsigned char *)BITMAP_ADDR;
-    test[0] = 0xAA;
-    if (test[0] != 0xAA) {
-        uart_puts("  ERROR: Cannot write to bitmap at ");
-        uart_put_hex(BITMAP_ADDR);
-        uart_puts("!\n");
-        return;
-    }
-    test[0] = 0;
+    // The bitmap goes after the kernel, and after that is the first page
+    unsigned long bitmap = ((unsigned long)__stack_top + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1UL);
+    unsigned long words = (end_page + WORD_BITS - 1) / WORD_BITS;
+    page_bitmap = (unsigned long *)bitmap;
+    first_page = (bitmap + words * sizeof(unsigned long) + PAGE_SIZE - 1) / PAGE_SIZE;
 
-    // Quick test: can we write to heap region?
-    volatile unsigned char *test2 = (volatile unsigned char *)pages_start;
-    test2[0] = 0xBB;
-    if (test2[0] != 0xBB) {
-        uart_puts("  ERROR: Cannot write to heap at ");
-        uart_put_hex(pages_start);
-        uart_puts("!\n");
-        return;
-    }
-    test2[0] = 0;
-
-    // Clear bitmap
-    for (unsigned long i = 0; i < BITMAP_SIZE; i++)
-        page_bitmap[i] = 0x00;
-
-    used_pages = 0;
+    for (unsigned long i = 0; i < words; i++)
+        page_bitmap[i] = ~0UL;
+    for (int i = 0; i < range_count; i++)
+        for (unsigned long page = ranges[i].start / PAGE_SIZE;
+             page < ranges[i].end / PAGE_SIZE; page++)
+            if (page >= first_page && !is_programs_tar(page)) {
+                bitmap_clear(page);
+                total_pages++;
+            }
 
     // Reserve heap pages
-    heap_start = (unsigned char *)pages_start;
+    heap_start = (unsigned char *)(first_page * PAGE_SIZE);
     for (unsigned long i = 0; i < HEAP_PAGES; i++) {
-        bitmap_set(i);
+        bitmap_set(first_page + i);
         used_pages++;
     }
     heap_end = heap_start + HEAP_SIZE;
     heap_brk = heap_start;
     free_list = 0;
+    search_start = first_page + HEAP_PAGES;
+
+    uart_puts("  ");
+    uart_put_dec(total_pages * PAGE_SIZE / MB);
+    uart_puts(" MB to use\n");
 }
 
 void *page_alloc(void) { return page_alloc_n(1); }
@@ -108,16 +196,17 @@ void *page_alloc(void) { return page_alloc_n(1); }
 
 static void *page_alloc_n_locked(unsigned int count) {
     if (count == 0) return 0;
-    unsigned long i = 0;
-    while (i + count <= total_pages) {
-        int found = 1;
-        for (unsigned long j = 0; j < count; j++) {
-            if (bitmap_test(i + j)) { i = i + j + 1; found = 0; break; }
+    unsigned long page = bitmap_find(search_start, end_page, 0);
+    search_start = page;
+    while (page + count <= end_page) {
+        unsigned long used = bitmap_find(page, page + count, 1);
+        if (used == page + count) {
+            for (unsigned long i = 0; i < count; i++) bitmap_set(page + i);
+            used_pages += count;
+            if (page == search_start) search_start += count;
+            return (void *)(page * PAGE_SIZE);
         }
-        if (found) {
-            for (unsigned long j = 0; j < count; j++) { bitmap_set(i + j); used_pages++; }
-            return (void *)((first_free_page + i) * PAGE_SIZE);
-        }
+        page = bitmap_find(used, end_page, 0);
     }
     return 0;
 }
@@ -133,10 +222,11 @@ void page_free(void *addr) { page_free_n(addr, 1); }
 
 static void page_free_n_locked(void *addr, unsigned int count) {
     unsigned long page = (unsigned long)addr / PAGE_SIZE;
-    if (page < first_free_page) return;
-    unsigned long local = page - first_free_page;
-    for (unsigned long i = 0; i < count; i++) {
-        if (bitmap_test(local + i)) { bitmap_clear(local + i); used_pages--; }
+    for (; count > 0; count--, page++) {
+        if (!is_ours(page) || !bitmap_test(page)) continue;
+        bitmap_clear(page);
+        used_pages--;
+        if (page < search_start) search_start = page;
     }
 }
 
@@ -146,8 +236,10 @@ void page_free_n(void *addr, unsigned int count) {
     spin_unlock_irqrestore(&memory_lock, flags);
 }
 
+// ---- kmalloc ----
+
 static void *kmalloc_locked(unsigned long size) {
-    if (size == 0) return 0;
+    if (size == 0 || size > total_pages * PAGE_SIZE) return 0;
     size = (size + 15) & ~15UL;
     unsigned long total = size + HEADER_SIZE;
 

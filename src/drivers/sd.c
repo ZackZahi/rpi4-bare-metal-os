@@ -15,7 +15,7 @@
 #include "sd.h"
 #include "timer.h"
 #include "task.h"
-#include "mmu.h"
+#include "mailbox.h"
 #include "uart.h"
 
 #define EMMC1_BASE      0xFE300000UL
@@ -152,41 +152,12 @@ static int wait_interrupt(unsigned int bit, unsigned int timeout_ms) {
 
 // ---- Clock ----
 
-// Ask the Pi's firmware how fast the clock of a controller is. This goes through the
-// "mailbox": we give it the address of a message, and it writes the answer in there.
+// Ask the Pi's firmware how fast the clock of a controller is
 static unsigned int get_base_clock(void) {
-    #define MAILBOX_BASE 0xFE00B880UL
-    volatile unsigned int *const status = (volatile unsigned int *)(MAILBOX_BASE + 0x18);
-    volatile unsigned int *const read = (volatile unsigned int *)(MAILBOX_BASE + 0x00);
-    volatile unsigned int *const write = (volatile unsigned int *)(MAILBOX_BASE + 0x20);
-    const unsigned int full = 1u << 31, empty = 1u << 30, channel = 8;
-
-    // The firmware doesn't see our cache, so nothing else may be in the same line
-    static volatile unsigned int message[16] __attribute__((aligned(64)));
-    message[0] = sizeof(message);
-    message[1] = 0;             // This is a request
-    message[2] = 0x00030002;    // Get the rate of a clock
-    message[3] = 8;
-    message[4] = 0;
-    message[5] = base == EMMC2_BASE ? 12 : 1;
-    message[6] = 0;
-    message[7] = 0;             // End of the list
-    cache_clean_range(message, sizeof(message));
-
-    // It uses other addresses for the same memory: these are the ones without a cache
-    unsigned int address = (unsigned int)(unsigned long)message | 0xC0000000u | channel;
-    unsigned int rate = 0;
-    unsigned long start = timer_get_us();
-    while ((*status & full) && timer_get_us() - start < 100000) {}
-    *write = address;
-    while (timer_get_us() - start < 200000) {
-        if ((*status & empty) || *read != address) continue;
-        cache_clean_range(message, sizeof(message));    // Forget our old copy
-        if (message[1] == 0x80000000) rate = message[6];
-        break;
-    }
-    // If it didn't tell, take more than it can be. Too slow for the card is safe.
-    return rate ? rate : 250000000;
+    unsigned int values[2] = { base == EMMC2_BASE ? 12 : 1, 0 };
+    // If it doesn't tell, take more than it can be. Too slow for the card is safe.
+    if (mailbox_ask(MAILBOX_CLOCK_RATE, values, 2) != 0 || values[1] == 0) return 250000000;
+    return values[1];
 }
 
 static int set_clock(unsigned int base_clock, unsigned int rate) {

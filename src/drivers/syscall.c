@@ -275,7 +275,9 @@ static long sys_list_tasks(unsigned long user_tasks, unsigned long max) {
     task_info_t tasks[MAX_TASKS];
     unsigned long count = task_list(tasks);
     unsigned long n = count < max ? count : max;
-    return vm_copy_to_user(user_tasks, tasks, n * sizeof(tasks[0])) == 0 ? (long)count : -1;
+    // With max = 0 the program only wants the number, and gives no address
+    if (n > 0 && vm_copy_to_user(user_tasks, tasks, n * sizeof(tasks[0])) != 0) return -1;
+    return count;
 }
 
 static long sys_kill(unsigned long id) {

@@ -7,8 +7,8 @@
 #ifndef TAR_H
 #define TAR_H
 
-// Where it is loaded. Same number in the Makefile and in config.txt. It is above
-// the 64MB that memory.c hands out, so nothing overwrites it.
+// Where it is loaded. Same number in the Makefile and in config.txt. memory.c
+// never hands out this memory, so nothing overwrites it.
 #define PROGRAMS_TAR_ADDR   0x08000000UL
 #define PROGRAMS_TAR_MAX    (16UL * 1024 * 1024)
 

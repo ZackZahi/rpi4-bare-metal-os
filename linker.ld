@@ -38,4 +38,7 @@ SECTIONS
     }
     
     __bss_size = (__bss_end - __bss_start) >> 3;
+
+    /* Core 0's stack, 64KB, grows down from here. memory.c hands out what is above. */
+    __stack_top = ALIGN(__bss_end, 16) + 64K;
 }

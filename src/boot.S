@@ -5,7 +5,7 @@
 //   ...              = .text, .rodata, .data
 //   __bss_start      = start of BSS
 //   __bss_end        = end of BSS
-//   __bss_end + 64KB = stack top (grows downward)
+//   __stack_top      = 64KB above that (grows downward)
 //
 // IRQs are NOT enabled here. kernel_main enables them after
 // GIC, timer, and memory are all initialized.
@@ -61,10 +61,7 @@ bss_clear_loop:
 
 bss_clear_done:
     // Set stack pointer ABOVE BSS + 64KB
-    ldr     x1, =__bss_end
-    add     x1, x1, #15
-    and     x1, x1, #~15
-    add     x1, x1, #(64 * 1024)
+    ldr     x1, =__stack_top
     mov     sp, x1
 
     // Set up exception vector table

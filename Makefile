@@ -21,6 +21,7 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/task.o \
        $(BUILD_DIR)/sync.o \
        $(BUILD_DIR)/memory.o \
+       $(BUILD_DIR)/mailbox.o \
        $(BUILD_DIR)/mmu.o \
        $(BUILD_DIR)/vm.o \
        $(BUILD_DIR)/syscall.o \

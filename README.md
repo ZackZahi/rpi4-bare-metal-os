@@ -13,7 +13,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Arguments, keyboard and files for programs** — the shell passes arguments, waits for the program, and Ctrl+C stops it
 * ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. The shell is one of them
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
-* ✅ **Physical memory allocator** — 64MB managed, 2KB bitmap, kmalloc/kfree (256KB heap)
+* ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **SD card** — a FAT32 card is the folder `/sd`. Files there stay when the power is off, and any computer can read them
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
@@ -52,6 +52,7 @@ rpi4-bare-metal-os/
 │       ├── task.c          - Task scheduler (preemptive round-robin, sleep)
 │       ├── sync.c          - Mutexes and message queues
 │       ├── memory.c        - Page allocator + kmalloc heap
+│       ├── mailbox.c       - Asks the firmware how much RAM there is, and for clock rates
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
@@ -81,6 +82,7 @@ rpi4-bare-metal-os/
 │   ├── task.h
 │   ├── sync.h
 │   ├── memory.h
+│   ├── mailbox.h
 │   ├── mmu.h
 │   ├── vm.h
 │   ├── syscall.h
@@ -121,6 +123,7 @@ This launches QEMU with 4 cores (`-smp 4`). You should see:
 ========================================
 
 Initializing memory...
+  1967 MB to use
 Initializing MMU...
   MMU enabled! Identity-mapped with caches on.
 Initializing filesystem...
@@ -297,7 +300,7 @@ CPU: ARM Cortex-A72 (ARMv8-A) x 4 cores
 Timer: 62500000 Hz
 Scheduler: preemptive round-robin on all cores (100ms quantum)
 Max tasks: 16
-Memory: 63 MB free / 64 MB total
+Memory: 1966 MB free / 1967 MB total
 
 rpi4:/> burn
 Started 3 tasks in the background (see cpus and top)
@@ -419,11 +422,15 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 | Address Range | Size | Description |
 |---------------|------|-------------|
 | `0x00000000 - 0x0007FFFF` | 512KB | Firmware / spin table |
-| `0x00080000 - 0x0009FFFF` | ~128KB | Kernel code + data + BSS |
-| `0x000A0000+` | ~64MB | Page allocator + heap |
-| `0x08000000` | up to 16MB | `programs.tar`, read once at boot |
+| `0x00080000+` | ~450KB | Kernel code + data + BSS + stack |
+| after the kernel | 32KB per GB of RAM | Bitmap of the page allocator |
+| up to `~0x3B400000` | ~930MB | Page allocator + heap. The firmware says where it ends |
+| `0x08000000` | up to 16MB | `programs.tar`, read once at boot. Not handed out |
+| `~0x3B400000 - 0x3FFFFFFF` | ~76MB | The graphics processor's |
+| `0x40000000 - 0xFBFFFFFF` | up to 3GB | Page allocator, on boards with 2GB or more |
+| `0x100000000 - 0x1FFFFFFFF` | 4GB | Page allocator, on boards with 8GB |
 | `0x8000000000+` | — | Private memory, different in each process |
-| `0xC0000000 - 0xFFFFFFFF` | 1GB | Device memory (MMIO) |
+| `0xFC000000 - 0xFFFFFFFF` | 64MB | Device memory (MMIO) |
 | `0xFE000000` | — | BCM2711 peripherals (UART, GPIO) |
 | `0xFF800000` | — | ARM Local Peripherals (timer routing) |
 | `0xFF840000` | — | GIC-400 (distributor + CPU interface) |
@@ -431,7 +438,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 ### MMU Configuration
 
 * 4KB granule, 48-bit virtual address space
-* 2MB block descriptors at L2 for the kernel (16KB of page tables), 4KB pages for process memory
+* 2MB and 1GB block descriptors for the kernel (16KB of page tables), 4KB pages for process memory
 * RAM: Normal memory, write-back cacheable, inner shareable
 * Devices: Device-nGnRnE, outer shareable
 * Identity mapped (VA == PA)
@@ -444,7 +451,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * **UART**: PL011, 115200 baud, 8N1
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 16 tasks
-* **Memory**: 64MB managed, 4KB pages, 256KB kmalloc heap
+* **Memory**: all RAM of the board (QEMU has 2GB), 4KB pages, 256KB kmalloc heap
 * **Filesystem**: In-memory ramfs, 128 nodes, 1MB max file size
 * **SD card**: FAT32, up to 4GB per file, 25 MHz with 4 data lines, no DMA
 

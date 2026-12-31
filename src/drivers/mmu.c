@@ -6,28 +6,36 @@
 //
 // Translation: VA → L0 table → L1 table → L2 block (2MB)
 //
-// Memory map (1GB RAM + peripherals):
+// Memory map:
 //   0x00000000 - 0x3FFFFFFF  : RAM (1GB) — Normal, cacheable
-//   0x40000000 - 0xFBFFFFFF  : unmapped
+//   0x40000000 - 0xFBFFFFFF  : RAM, as far as the board has it. The rest is unmapped
 //   0xFC000000 - 0xFFFFFFFF  : Peripherals — Device memory
 //     0xFE000000 : BCM2711 peripherals (UART, GPIO, etc.)
 //     0xFF800000 : ARM Local peripherals (timer IRQ routing)
 //     0xFF840000 : GIC-400
+//   0x100000000+             : RAM, on boards with 8GB
 //
 // Page table structure (4KB granule, 48-bit VA):
 //   L0: 512 entries, each covers 512GB — we use entry 0
-//   L1: 512 entries, each covers 1GB  — we use entries 0 and 3
+//   L1: 512 entries, each covers 1GB  — entries 0 and 3 point to L2 tables, the
+//       other GBs of RAM are block descriptors
 //   L2: 512 entries, each covers 2MB  — block descriptors
 //
 // We need:
 //   1 x L0 table (4KB)
 //   1 x L1 table (4KB)
 //   1 x L2 table for RAM region   (4KB) — maps 0x00000000-0x3FFFFFFF
-//   1 x L2 table for device region (4KB) — maps 0xC0000000-0xFFFFFFFF
+//   1 x L2 table for device region (4KB) — maps 0xC0000000-0xFFFFFFFF,
+//     where the first part is RAM on boards with 4GB or more
 // Total: 16KB of page tables
 
 #include "mmu.h"
+#include "memory.h"
 #include "uart.h"
+
+#define GB              (1UL << 30)
+#define BLOCK_SIZE      (2UL * 1024 * 1024)
+#define DEVICES_START   0xFC000000UL
 
 // Convenience macros for block descriptors
 #define BLOCK_DEVICE    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_DEVICE) | PT_OSH | PT_AP_RW_EL1 | PT_PXN | PT_UXN)
@@ -44,6 +52,20 @@ static unsigned long l2_dev_table[512] __attribute__((aligned(4096)));
 static int mmu_enabled = 0;
 
 // ---- MMU initialization ----
+
+// Map RAM above the first GB. That one is always mapped, with the graphics
+// processor's part.
+static void map_high_ram(unsigned long start, unsigned long end) {
+    for (unsigned long phys = start < GB ? GB : start; phys < end; ) {
+        if (phys / GB == 3) {       // Shared with the devices
+            l2_dev_table[(phys - 3 * GB) / BLOCK_SIZE] = phys | BLOCK_NORMAL;
+            phys += BLOCK_SIZE;
+        } else {
+            l1_table[phys / GB] = phys | BLOCK_NORMAL;
+            phys += GB;
+        }
+    }
+}
 
 void mmu_init(void) {
     uart_puts("  Setting up page tables...\n");
@@ -63,18 +85,20 @@ void mmu_init(void) {
         l2_ram_table[i] = phys | BLOCK_NORMAL;
     }
 
-    // ---- L2 Device table: map 0xC0000000 - 0xFFFFFFFF (1GB) as Device ----
+    // ---- L2 Device table: map 0xFC000000 - 0xFFFFFFFF as Device ----
     // This covers all BCM2711 peripherals, ARM local periphs, GIC
-    for (int i = 0; i < 512; i++) {
-        unsigned long phys = 0xC0000000UL + (unsigned long)i * (2UL * 1024 * 1024);
-        l2_dev_table[i] = phys | BLOCK_DEVICE;
-    }
+    for (unsigned long phys = DEVICES_START; phys < 4 * GB; phys += BLOCK_SIZE)
+        l2_dev_table[(phys - 3 * GB) / BLOCK_SIZE] = phys | BLOCK_DEVICE;
 
     // ---- L1 table: 512 entries, each covers 1GB ----
     // Entry 0: points to l2_ram_table  (covers 0x00000000 - 0x3FFFFFFF)
     // Entry 3: points to l2_dev_table  (covers 0xC0000000 - 0xFFFFFFFF)
+    // Others: RAM above the first GB, if there is any
     l1_table[0] = (unsigned long)l2_ram_table | TABLE_ENTRY;
     l1_table[3] = (unsigned long)l2_dev_table | TABLE_ENTRY;
+    const memory_range_t *ram;
+    for (int i = 0; (ram = memory_get_range(i)); i++)
+        map_high_ram(ram->start, ram->end);
 
     // ---- L0 table: 512 entries, each covers 512GB ----
     // Entry 0: points to l1_table (covers 0x00000000 - 0x7FFFFFFFFF)
@@ -222,8 +246,16 @@ void mmu_dump_config(void) {
 
     // Show mapping summary
     uart_puts("\nMemory map:\n");
-    uart_puts("  0x00000000-0x3FFFFFFF  1GB RAM    (Normal, cacheable)\n");
-    uart_puts("  0xC0000000-0xFFFFFFFF  1GB Device (UART, GIC, timers)\n");
+    uart_puts("  0x00000000-0x3FFFFFFF  RAM    (Normal, cacheable)\n");
+    const memory_range_t *ram;
+    for (int i = 1; (ram = memory_get_range(i)); i++) {
+        uart_puts("  ");
+        uart_put_hex(ram->start);
+        uart_puts("-");
+        uart_put_hex(ram->end - 1);
+        uart_puts("  RAM (Normal, cacheable)\n");
+    }
+    uart_puts("  0xFC000000-0xFFFFFFFF  Device (UART, GIC, timers)\n");
     uart_puts("  0x8000000000 and up    Private memory, different in each process\n");
 
     uart_puts("\nPage tables: ");
