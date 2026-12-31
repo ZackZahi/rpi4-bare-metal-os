@@ -113,6 +113,27 @@ unsigned long str_len(const char *s) {
     return n;
 }
 
+void *memcpy(void *to, const void *from, unsigned long size) {
+    unsigned char *d = to;
+    const unsigned char *s = from;
+    // 8 bytes at a time is a lot faster, but only works for aligned addresses
+    if ((((unsigned long)d | (unsigned long)s) & 7) == 0)
+        for (; size >= 8; size -= 8, d += 8, s += 8)
+            *(unsigned long *)d = *(const unsigned long *)s;
+    while (size--) *d++ = *s++;
+    return to;
+}
+
+void *memset(void *p, int value, unsigned long size) {
+    unsigned char *d = p;
+    unsigned long word = (unsigned char)value * 0x0101010101010101UL;
+    if (((unsigned long)d & 7) == 0)
+        for (; size >= 8; size -= 8, d += 8)
+            *(unsigned long *)d = word;
+    while (size--) *d++ = value;
+    return p;
+}
+
 int write_all(int fd, const char *data, unsigned long size) {
     while (size > 0) {
         long n = write(fd, data, size);

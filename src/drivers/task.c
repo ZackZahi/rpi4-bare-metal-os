@@ -28,7 +28,9 @@
 //   - A core with nothing to run switches to its own idle task, which is
 //     never in the queue.
 //   - Switching task also switches to its page tables (vm.c). A process's
-//     memory is freed once no core uses those tables any more.
+//     memory is freed once no core uses those tables any more. That happens with
+//     interrupts off, so if it has much memory, the cleaner does it. This is a
+//     task that isn't in task_pool, so ps doesn't show it and nobody can kill it.
 //   - One process at a time has the keyboard: the foreground process. The kernel's
 //     own task (task 0) lends it to the shell, which lends it to a program that it
 //     starts, and so on. When one of them ends, the keyboard goes back to its
@@ -68,6 +70,18 @@ static unsigned int next_task_id = 0;
 // Idle cores already told to look for work, so the next task that wakes up
 // goes to a different one
 static int core_kicked[NUM_CORES];
+
+// Frees the memory of big processes that have ended
+static struct {
+    task_t task;
+    vm_space_t *todo;       // List
+    task_queue_t idle;      // The cleaner itself is in here if it has nothing to do
+    task_queue_t waiters;   // Tasks in cleaner_wait()
+} cleaner;
+
+// A space with more pages than this is for the cleaner. Freeing fewer takes less time
+// than telling it.
+#define CLEANER_PAGES 256
 
 static const char sleep_reason[] = "sleep";     // task->waiting_for in task_sleep()
 
@@ -205,6 +219,33 @@ static void init_idle_task(unsigned int core_id) {
     strcpy_local(idle->name, "idle");
 }
 
+static void cleaner_loop(void) {
+    while (1) {
+        unsigned long flags = sched_lock("cleaner");
+        vm_space_t *space = cleaner.todo;
+        if (space) {
+            cleaner.todo = space->next;
+            spin_unlock_irqrestore(&scheduler_lock, flags);
+            vm_destroy(space);      // With interrupts on, and others get their turn
+            continue;
+        }
+        task_t *task;
+        while ((task = sched_dequeue(&cleaner.waiters)))
+            sched_wake(task);
+        sched_block(&cleaner.idle, "work");
+        irq_restore(flags);
+    }
+}
+
+int cleaner_wait(void) {
+    unsigned long flags = sched_lock("cleaner_wait");
+    int busy = cleaner.task.queue != &cleaner.idle;
+    if (busy) sched_block(&cleaner.waiters, "memory");
+    else      spin_unlock(&scheduler_lock);
+    irq_restore(flags);
+    return busy;
+}
+
 void scheduler_init(void) {
     for (int i = 0; i < MAX_TASKS; i++) {
         task_pool[i].state = TASK_DEAD;
@@ -230,6 +271,12 @@ void scheduler_init(void) {
     // Core 0's own context is task 0, so its idle task starts from scratch
     init_idle_task(0);
     init_task_trapframe(&idle_tasks[0], idle_loop, 0);
+
+    cleaner.task.state = TASK_READY;
+    cleaner.task.cpu = -1;
+    strcpy_local(cleaner.task.name, "cleaner");
+    init_task_trapframe(&cleaner.task, cleaner_loop, 0);
+    queue_push(&ready_queue, &cleaner.task);
 }
 
 // Adopt a secondary core's current context as its idle task
@@ -375,7 +422,16 @@ void task_create(void (*entry_point)(void), const char *name) {
 
 // Free what a process had. Not while holding scheduler_lock.
 static void free_remains(remains_t *r) {
-    if (r->space) vm_destroy(r->space);
+    if (r->space && r->space->pages > CLEANER_PAGES) {
+        unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+        r->space->next = cleaner.todo;
+        cleaner.todo = r->space;
+        if (sched_dequeue(&cleaner.idle))
+            sched_wake(&cleaner.task);
+        spin_unlock_irqrestore(&scheduler_lock, flags);
+    } else if (r->space) {
+        vm_destroy(r->space);
+    }
     if (r->files) fs_files_destroy(r->files);
 }
 
@@ -444,20 +500,23 @@ int process_create(const char *path, int argc, const char *const argv[], int fla
         name[n] = file_name[n];
     name[n] = '\0';
 
-    remains_t memory = { vm_create(), fs_files_create(fds) };
-    if (!memory.space) {
-        *error = "too many processes";
-    } else if (!memory.files) {
-        *error = "not enough memory";
-    } else {
-        user_start_t start;
-        *error = load_program(memory.space, path, argc, argv, &start);
-        if (!*error) {
-            int id = create_task(name, 0, &start, memory, flags, error);
-            if (id >= 0) return id;
+    do {
+        remains_t memory = { vm_create(), fs_files_create(fds) };
+        if (!memory.space) {
+            *error = "too many processes";
+        } else if (!memory.files) {
+            *error = "not enough memory";
+        } else {
+            user_start_t start;
+            *error = load_program(memory.space, path, argc, argv, &start);
+            if (!*error) {
+                int id = create_task(name, 0, &start, memory, flags, error);
+                if (id >= 0) return id;
+            }
         }
-    }
-    free_remains(&memory);
+        free_remains(&memory);
+        // If a big program has just ended, its memory may be on its way
+    } while (cleaner_wait());
     return -1;
 }
 

@@ -138,6 +138,9 @@ const char *elf_load(vm_space_t *space, const void *file, unsigned long size,
     if (!entry_ok || (header.e_entry & 3))
         return "doesn't start in its own code";
 
+    // The page between them stays empty, so a loop that runs past the end of an array
+    // is noticed there, and doesn't change the heap
+    space->heap = next_free + PAGE_SIZE;
     *entry = header.e_entry;
     return 0;
 }

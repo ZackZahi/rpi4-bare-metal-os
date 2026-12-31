@@ -99,6 +99,10 @@ int process_has_parent(void);   // Will another process hear how this one ends?
 // until it has the keyboard back. Returns how that process ended.
 process_end_t process_wait_foreground(void);
 
+// The memory of a big process is freed after it has ended, by a task of its own (the
+// cleaner). If that is busy, wait until it is done and return 1. Otherwise return 0.
+int cleaner_wait(void);
+
 int task_is_foreground(void);           // Does the current process have the keyboard, maybe
                                         // together with others in its job?
 

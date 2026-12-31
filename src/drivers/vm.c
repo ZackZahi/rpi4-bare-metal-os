@@ -30,6 +30,10 @@ static spinlock_t spaces_lock = SPINLOCK_INIT;  // Protects in_use
 #define PAGE_CODE       (PAGE_PRIVATE | PT_AP_RO_ALL)
 #define PAGE_CONST      (PAGE_PRIVATE | PT_AP_RO_ALL | PT_UXN)
 
+// A process can't make its heap so big that less than this is free (4MB). Or the kernel
+// couldn't start a program or open a file any more.
+#define KEEP_FREE       1024
+
 static void *alloc_zeroed_page(void) {
     unsigned long *page = page_alloc();
     if (page)
@@ -76,6 +80,8 @@ vm_space_t *vm_create(void) {
     if (!space) return 0;
 
     space->pages = 0;
+    space->heap = 0;
+    space->heap_pages = 0;
     space->l0 = alloc_zeroed_page();
     if (!space->l0) {
         space->in_use = 0;
@@ -98,13 +104,17 @@ static void free_table(unsigned long *table, int level) {
     page_free(table);
 }
 
-void vm_destroy(vm_space_t *space) {
-    // Every core must forget these translations before the pages, or the ASID,
-    // go to someone else
+// Every core must forget a space's translations before its pages, or its ASID, go to
+// someone else
+static void forget_translations(vm_space_t *space) {
     asm volatile("dsb ishst\n"
                  "tlbi aside1is, %0\n"
                  "dsb ish\n"
                  "isb" :: "r"((unsigned long)space->asid << 48) : "memory");
+}
+
+void vm_destroy(vm_space_t *space) {
+    forget_translations(space);
 
     // Not entry 0: that is the kernel's
     if (space->l0[1] & PT_VALID)
@@ -124,20 +134,68 @@ int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_
     unsigned long flags = kind == VM_CODE  ? PAGE_CODE :
                           kind == VM_CONST ? PAGE_CONST : PAGE_DATA;
     int result = 0;
-    for (; pages > 0; pages--, addr += PAGE_SIZE) {
+    for (; pages > 0 && result == 0; pages--, addr += PAGE_SIZE) {
+        // If the process is killed, that has to wait until its tables have the page.
+        // Otherwise nobody would free it.
+        unsigned long irq = irq_save();
         unsigned long *entry = find_entry(space, addr, 1);
         void *page = (entry && !(*entry & PT_VALID)) ? alloc_zeroed_page() : 0;
-        if (!page) {
+        if (page) {
+            asm volatile("dsb ishst" ::: "memory");
+            *entry = (unsigned long)page | flags;
+            space->pages++;
+        } else {
             result = -1;
-            break;
         }
-        asm volatile("dsb ishst" ::: "memory");
-        *entry = (unsigned long)page | flags;
-        space->pages++;
+        irq_restore(irq);
     }
     asm volatile("dsb ishst\n"
                  "isb" ::: "memory");
     return result;
+}
+
+static void shrink_heap(vm_space_t *space, unsigned long pages) {
+    while (space->heap_pages > pages) {
+        // A few at a time, because interrupts are off, for the same reason as in
+        // vm_alloc()
+        void *unused[64];
+        int count = 0;
+        unsigned long irq = irq_save();
+        while (space->heap_pages > pages && count < 64) {
+            space->heap_pages--;
+            unsigned long *entry = find_entry(space, space->heap + space->heap_pages * PAGE_SIZE, 0);
+            unused[count++] = entry_target(*entry);
+            *entry = 0;
+            space->pages--;
+        }
+        forget_translations(space);
+        while (count > 0) page_free(unused[--count]);
+        irq_restore(irq);
+    }
+}
+
+int vm_resize_heap(vm_space_t *space, unsigned long pages) {
+    // One page before the stack stays empty, to notice a stack that grows too big
+    unsigned long end = USER_STACK_BASE - PAGE_SIZE;
+    unsigned long old = space->heap_pages;
+    if (pages <= old) {
+        shrink_heap(space, pages);
+        return 0;
+    }
+    if (space->heap > end || pages > (end - space->heap) / PAGE_SIZE ||
+        pages - old + KEEP_FREE > memory_get_free_pages())
+        return -1;
+
+    while (space->heap_pages < pages) {
+        // Look again each time: others take memory too, and so do the page tables
+        if (memory_get_free_pages() <= KEEP_FREE ||
+            vm_alloc(space, space->heap + space->heap_pages * PAGE_SIZE, 1, VM_DATA) != 0) {
+            shrink_heap(space, old);
+            return -1;
+        }
+        space->heap_pages++;
+    }
+    return 0;
 }
 
 void vm_code_written(vm_space_t *space, unsigned long addr, unsigned int pages) {

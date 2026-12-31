@@ -13,7 +13,8 @@
 // Put a program in an address space that has no private memory yet.
 // file, size: the whole ELF file, in kernel memory. It can contain anything: a
 //   broken file gives an error.
-// entry: set to the address of the program's first instruction.
+// entry: set to the address of the program's first instruction. This also decides where
+//   the space's heap starts.
 // Returns 0, or what is wrong as text for the user. Then part of the program
 // may already be in the space, so the caller has to destroy it.
 const char *elf_load(vm_space_t *space, const void *file, unsigned long size,

@@ -48,6 +48,11 @@
 #define SYS_KIND    21  // fd_kind(fd): returns KIND_..., or -1 if it isn't open
 #define SYS_DISK    22  // disk_info(info): fills in a disk_info_t about the SD card, the
                         //   folder /sd. Returns 0, or -1 if there is no card.
+#define SYS_HEAP    23  // resize_heap(size): the heap is memory of this process that starts empty
+                        //   and can grow and shrink at its end. This makes it size bytes big,
+                        //   rounded up to whole pages. New memory is zeroed. Returns the address
+                        //   where it starts, which never changes, or -1 if there is not enough
+                        //   memory. For programs, malloc() does this.
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops

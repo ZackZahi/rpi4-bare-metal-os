@@ -12,6 +12,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **User mode and system calls** — programs run at EL0, can't touch the kernel, and ask it for services with `svc`
 * ✅ **Arguments, keyboard and files for programs** — the shell passes arguments, waits for the program, and Ctrl+C stops it
 * ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. The shell is one of them
+* ✅ **Memory on demand** — programs have `malloc()`, `calloc()`, `realloc()` and `free()`, up to all the RAM there is
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -66,13 +67,14 @@ rpi4-bare-metal-os/
 ├── user/                   - Programs that run in user mode
 │   ├── start.S             - First code of every program: calls main(), then exit
 │   ├── user.h, lib.c       - System calls, printf and other helpers
+│   ├── malloc.c            - malloc, calloc, realloc and free
 │   ├── user.ld             - Linker script for programs
 │   ├── sh.c                - The shell
 │   ├── ls.c, cat.c, write.c, note.c, copy.c, touch.c, rm.c, mkdir.c, rmdir.c
-│   ├── grep.c, head.c, wc.c, more.c - For the output of other programs
+│   ├── grep.c, head.c, sort.c, wc.c, more.c - For the output of other programs
 │   ├── info.c, time.c, mem.c, disk.c, cpus.c, top.c - Show what the system is doing
 │   ├── repeat.c, together.c, burn.c - Start other programs
-│   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c
+│   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c, heaptest.c
 ├── include/
 │   ├── uart.h
 │   ├── console.h
@@ -134,7 +136,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  31 files
+  33 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
 
@@ -202,7 +204,7 @@ Type the text, and Ctrl+D on an empty line to finish.
 >
 Wrote 55 bytes to count
 rpi4:/> ./count /bin
-30 lines, 90 words, 666 bytes
+33 lines, 99 words, 736 bytes
 ```
 
 There are no variables, `if` or loops yet.
@@ -231,6 +233,7 @@ There are no variables, `if` or loops yet.
 | `more FILE` | Show a file one screen at a time. Also `help \| more` |
 | `grep TEXT [FILES]` | Show the lines that contain a text |
 | `head [LINES [FILE]]` | Show the first lines, 10 if you don't say how many |
+| `sort [-r] [FILES]` | Show the lines in alphabetical order, or in reverse with `-r` |
 | `wc [FILES]` | Count lines, words and bytes |
 | `write FILE` | Replace a file with what you type (Ctrl+D ends it), or with its input |
 | `note FILE` | Add lines that you type, or its input, to the end of a file |
@@ -265,6 +268,7 @@ There are no variables, `if` or loops yet.
 | `together NAMES` | Run programs at the same time, and tell how each one ended |
 | `together private private` | Show that two processes can use the same address |
 | `fault`, `snoop` | Break the rules, and get stopped |
+| `heaptest [ROUNDS]` | Test `malloc()`, `realloc()` and `free()` with random sizes |
 
 ### The Kernel's Own Console
 
@@ -366,9 +370,9 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 ### Processes and User Mode
 
-A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, and a 16KB stack at the very end.
+A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind` and `disk_info`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info` and `resize_heap`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
 * **Foreground** — one process at a time has the keyboard: the shell at its prompt, or the program that it waits for. `read(0, ...)` gives it a whole line, which the user can edit first. `read_key()` gives it single keys, and `try_key()` doesn't wait for one
@@ -387,7 +391,8 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
 * **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
-* **Ending** — private memory and page tables are freed when a process exits, is killed, or faults
+* **Heap** — `resize_heap()` makes it bigger or smaller at its end, in pages of 4KB. A process can't take the last 4MB of RAM, so there is always enough left to run a command
+* **Ending** — private memory and page tables are freed when a process exits, is killed, or faults. If that is more than 1MB, a kernel task, the cleaner, does it, so that no core is kept from other work. Whoever needs that memory waits for it
 * **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
 
 ### The SD Card
@@ -399,6 +404,15 @@ Three parts work on top of each other:
 3. **fs.c** connects it to the rest: `open()`, `read()`, `list_dir()` and the others work the same in `/sd`
 
 The kernel's task `card` writes changes to the card every second, for programs that run long or were killed. If the card can't be written any more, `/sd` stops working until the next boot, so that it can't get worse.
+
+### malloc
+
+`malloc()` is part of each program that uses it (`user/malloc.c`), not of the kernel. It gets memory from the kernel in pieces of 64KB or more, and divides that into blocks:
+
+* **Blocks** — each has a 16-byte header with its size and that of the block before it. A block that is freed is joined with free neighbors, so memory doesn't fall apart into small pieces
+* **Lists** — free blocks are in lists by size, so finding one takes about the same time however many there are
+* **Giving back** — if 1MB or more is free at the end of the heap, the kernel gets it back. Free memory before that stays with the program until it ends
+* **Mistakes** — freeing something twice, or writing past the end of a block, is usually noticed by the next `free()` of it, which then ends the program with a message
 
 ### Loading a Program
 
@@ -414,7 +428,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 
 ### Adding a Program
 
-1. Write `user/NAME.c` with a `main()`, with or without `argc` and `argv`. It can use what is in `user/user.h`
+1. Write `user/NAME.c` with a `main()`, with or without `argc` and `argv`. It can use what is in `user/user.h`, including `malloc()`
 2. `make run`, then type `NAME` in the shell
 
 ### Memory Layout

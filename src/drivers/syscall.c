@@ -299,7 +299,17 @@ static long sys_read_key(unsigned long flags) {
     return key < 0 ? KEY_NONE : key;
 }
 
+static long sys_heap(unsigned long size) {
+    vm_space_t *space = get_current_task()->space;
+    if (size > PROCESS_END - PROCESS_BASE) return -1;
+    // If a big program has just ended, its memory may be on its way
+    while (vm_resize_heap(space, (size + PAGE_SIZE - 1) / PAGE_SIZE) != 0)
+        if (!cleaner_wait()) return -1;
+    return space->heap;
+}
+
 static long sys_info(unsigned long user_info) {
+    cleaner_wait();         // Or the memory of a program that has ended could still count
     // Every field gets a value, or the program would see old kernel memory
     system_info_t info;
     info.uptime = timer_get_us();
@@ -349,6 +359,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_PIPE:   return sys_pipe(a);
         case SYS_KIND:   return sys_kind(a);
         case SYS_DISK:   return sys_disk(a);
+        case SYS_HEAP:   return sys_heap(a);
         default:         return -1;
     }
 }

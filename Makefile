@@ -34,12 +34,14 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/smp.o \
        $(BUILD_DIR)/smp_entry.o
 
-# Programs that run in user mode: every .c file in user/, except the library.
+# Programs that run in user mode: every .c file in user/, except the library. A program
+# only gets those parts of the library that it uses, so one without malloc() stays small.
 # Each is linked on its own. They go in programs.tar, not in the kernel: it is
 # loaded next to the kernel, which unpacks it into its filesystem (tar.h).
 USER_DIR = user
 USER_BUILD = $(BUILD_DIR)/user
-USER_PROGRAMS = $(filter-out lib,$(patsubst $(USER_DIR)/%.c,%,$(wildcard $(USER_DIR)/*.c)))
+USER_LIB = lib malloc
+USER_PROGRAMS = $(filter-out $(USER_LIB),$(patsubst $(USER_DIR)/%.c,%,$(wildcard $(USER_DIR)/*.c)))
 USER_ELFS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.elf)
 
 PROGRAMS_TAR = programs.tar
@@ -69,8 +71,12 @@ $(USER_BUILD)/%.o: $(USER_DIR)/%.c | $(USER_BUILD)
 $(USER_BUILD)/%.o: $(USER_DIR)/%.S | $(USER_BUILD)
 	$(ARMGNU)-gcc $(ASMFLAGS) -I$(INC_DIR) -c $< -o $@
 
-$(USER_BUILD)/%.elf: $(USER_BUILD)/%.o $(USER_BUILD)/start.o $(USER_BUILD)/lib.o $(USER_DIR)/user.ld
-	$(ARMGNU)-ld -z max-page-size=4096 -T $(USER_DIR)/user.ld -o $@ $(filter %.o,$^)
+$(USER_BUILD)/lib.a: $(USER_LIB:%=$(USER_BUILD)/%.o)
+	rm -f $@
+	$(ARMGNU)-ar rcs $@ $^
+
+$(USER_BUILD)/%.elf: $(USER_BUILD)/%.o $(USER_BUILD)/start.o $(USER_BUILD)/lib.a $(USER_DIR)/user.ld
+	$(ARMGNU)-ld -z max-page-size=4096 -T $(USER_DIR)/user.ld -o $@ $(filter %.o %.a,$^)
 
 # The .elf files in build/user have the symbols for debugging. The copies in the
 # archive don't. COPYFILE_DISABLE keeps macOS from adding files of its own.

@@ -27,7 +27,10 @@ typedef struct vm_space {
     unsigned long *l0;      // Top-level page table
     unsigned int asid;      // Tags this space's entries in the TLB
     unsigned int pages;     // Private pages, not counting page tables
+    unsigned long heap;     // Where its heap starts, or 0 before elf_load()
+    unsigned long heap_pages;
     int in_use;
+    struct vm_space *next;  // For task.c, when it waits to be freed
 } vm_space_t;
 
 // In all of these, space 0 means the kernel's own page tables.
@@ -49,6 +52,12 @@ typedef enum {
 // before that stay until vm_destroy). Only the process itself may call this
 // for its own space, or whoever created it, before it starts.
 int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_t kind);
+
+// Make the current process's heap this many pages big. The heap starts just after the
+// program and can grow until the stack. New memory is zeroed, and what is cut off
+// is free for others at once. Returns 0, or -1 if there is not enough memory. Then
+// the heap has the size it had. The process can be killed while this is busy.
+int vm_resize_heap(vm_space_t *space, unsigned long pages);
 
 // Call after writing instructions to VM_CODE pages (with vm_copy), before the
 // process starts. Cores keep instructions in a cache of their own, which

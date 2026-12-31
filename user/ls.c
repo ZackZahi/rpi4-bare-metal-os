@@ -2,18 +2,27 @@
 
 #include "user.h"
 
-#define MAX_ENTRIES 64
-
 int main(int argc, char *argv[]) {
-    static dir_entry_t entries[MAX_ENTRIES];
     const char *path = argc > 1 ? argv[1] : ".";
+    dir_entry_t *entries = 0;
+    long room = 0;
 
-    long count = list_dir(path, entries, MAX_ENTRIES);
+    // First ask how many there are. If more were added since then, try again.
+    long count;
+    while ((count = list_dir(path, entries, room)) > room) {
+        free(entries);
+        room = count;
+        entries = malloc(room * sizeof(*entries));
+        if (!entries) {
+            print_error("ls: not enough memory\n");
+            return 1;
+        }
+    }
     if (count < 0) {
         print_error("ls: %s is not a folder\n", path);
         return 1;
     }
-    for (long i = 0; i < count && i < MAX_ENTRIES; i++) {
+    for (long i = 0; i < count; i++) {
         if (entries[i].is_dir)
             printf("  %s/\n", entries[i].name);
         else
@@ -21,7 +30,5 @@ int main(int argc, char *argv[]) {
     }
     if (count == 0)
         printf("(empty)\n");
-    if (count > MAX_ENTRIES)
-        printf("  and %d more\n", (int)count - MAX_ENTRIES);
     return 0;
 }

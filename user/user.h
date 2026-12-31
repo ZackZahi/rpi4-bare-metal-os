@@ -67,6 +67,11 @@ static inline int system_info(system_info_t *info) {
 static inline int disk_info(disk_info_t *info) {
     return syscall(SYS_DISK, (long)info, 0, 0);
 }
+// Returns 0 if there is not enough memory. Don't use this in a program with malloc().
+static inline void *resize_heap(unsigned long size) {
+    long start = syscall(SYS_HEAP, size, 0, 0);
+    return start < 0 ? 0 : (void *)start;
+}
 static inline int make_pipe(int fds[2])      { return syscall(SYS_PIPE, (long)fds, 0, 0); }
 static inline int fd_kind(int fd)            { return syscall(SYS_KIND, fd, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
@@ -77,6 +82,24 @@ static inline void __attribute__((noreturn)) exit(int code) {
     syscall(SYS_EXIT, code, 0, 0);
     __builtin_unreachable();
 }
+
+// ---- malloc.c ----
+
+// Get memory of any size, aligned to 16 bytes. It isn't zeroed. Returns 0 if there is not
+// enough. The kernel frees everything when the program ends.
+void *malloc(unsigned long size);
+
+// Memory for count things of this size, zeroed
+void *calloc(unsigned long count, unsigned long size);
+
+// Make memory from malloc() bigger or smaller. It keeps its content, but it can move, so
+// use the address that this returns. If that is 0, there is not enough memory, and the
+// old memory is still there. With p = 0, this is malloc().
+void *realloc(void *p, unsigned long size);
+
+// p: from the functions above, or 0. Anything else, or freeing something twice, ends the
+// program with a message.
+void free(void *p);
 
 // ---- lib.c ----
 
@@ -99,6 +122,10 @@ void print_text(const char *text, unsigned long size);
 extern int output_fd, error_fd;
 
 unsigned long str_len(const char *s);
+
+// The two areas must not overlap
+void *memcpy(void *to, const void *from, unsigned long size);
+void *memset(void *p, int value, unsigned long size);
 
 // Write all of it. Returns 0, or -1 if that failed.
 int write_all(int fd, const char *data, unsigned long size);
