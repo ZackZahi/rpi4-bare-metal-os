@@ -19,6 +19,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **SD card** — a FAT32 card is the folder `/sd`. Files there stay when the power is off, and any computer can read them
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
 * ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
+* ✅ **USB keyboard** — types in the shell and in programs, next to the serial port. It can be plugged in at any time, also into a hub
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
 * ✅ **ARM Generic Timer** — 100ms tick, SMP-safe
@@ -57,6 +58,9 @@ rpi4-bare-metal-os/
 │       ├── mailbox.c       - Asks the firmware how much RAM there is, for clock rates and for a screen
 │       ├── screen.c        - Text and pictures on the HDMI port
 │       ├── font.c          - The letters for that
+│       ├── usb.c          - USB devices: hubs and keyboards
+│       ├── dwc2.c         - USB controller driver
+│       ├── keyboard.c     - Turns the keys of a USB keyboard into characters
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
@@ -91,6 +95,9 @@ rpi4-bare-metal-os/
 │   ├── mailbox.h
 │   ├── screen.h
 │   ├── font.h
+│   ├── usb.h
+│   ├── usb_host.h
+│   ├── keyboard.h
 │   ├── mmu.h
 │   ├── vm.h
 │   ├── syscall.h
@@ -145,6 +152,8 @@ Unpacking programs.tar...
   35 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
+Looking for a USB keyboard...
+  1 found
 
 Ready!
 Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
@@ -152,9 +161,9 @@ Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
 rpi4:/> _
 ```
 
-Press `Ctrl+A` then `X` to exit QEMU.
+Press `Ctrl+A` then `X` in the terminal to exit QEMU.
 
-QEMU also opens a window. That is the screen, and it shows the same text. Type in the terminal, not in that window: the OS has no USB keyboard driver, so its only keyboard is the serial port.
+QEMU also opens a window. That is the screen, and it shows the same text. You can type in the terminal, which is the serial port, or click on the window and type there, which is a USB keyboard.
 
 ## The Screen
 
@@ -163,6 +172,17 @@ On a Pi 4, connect the display to the HDMI port next to the USB-C port. The OS u
 To see a program draw, try `mandel` (the Mandelbrot set: move with the arrow keys, zoom with `+` and `-`, stop with `q`) or `bounce`. When it ends, the text is back.
 
 Text can have colors, with the usual escape sequences: `printf("\033[31mred\033[0m")`. Only ASCII characters can be shown. Others, like é, appear as a box.
+
+## USB Keyboard
+
+`make run` gives QEMU a USB keyboard. It does the same as the serial port, with the arrows, Ctrl+C and so on.
+
+* **On a Pi 4, the driver is for the USB-C port only**, and it hasn't been tried on a real board yet. That port is also the power connector, so you need a USB-C to USB-A adapter for the keyboard, and have to power the board through the 5V and GND pins of the GPIO header. The four big USB ports have another controller, behind PCI Express, that the OS has no driver for yet. QEMU doesn't have that one
+* **Layout** — US. The OS only knows which key you press, not what is printed on it. For another layout, change the two tables in `keyboard.c`
+* **Which keyboards** — all that know the "boot protocol", which is what a PC's BIOS uses. That is nearly every keyboard. Up to 7 keyboards and hubs together
+* **Alt and F1 to F12** do nothing
+
+To see what is connected, type `exit` and then `usb`.
 
 ## SD Card
 
@@ -301,6 +321,7 @@ There are no variables, `if` or loops yet.
 | `memtest` | Test kernel memory |
 | `alloc N`, `pgalloc`, `pgfree ADDR` | Allocate N bytes, or allocate or free a 4KB page |
 | `mmu` | MMU/cache register dump |
+| `usb` | List the USB devices |
 | `ps`, `kill ID` | List tasks, or end one |
 
 ### Shell Features
@@ -381,6 +402,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 * **Sleep** — sleeping tasks are in a list sorted by wake-up time. Cores set their timer to the first one if it comes before their next 100ms tick
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
+* **Urgent tasks** — a driver's task can be marked as urgent. When its sleep is over and all cores are busy, it interrupts a task for a moment. Only the USB driver uses that, so that no key press is missed
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
 * **Ctrl+C** — while a program has the keyboard, the interrupt handler kills it directly, so it works even if the program never reads a key. If you press it just after Enter, before the shell has started the program, the program is stopped as soon as it is created
@@ -423,6 +445,16 @@ The firmware gives the kernel a framebuffer: memory with one number, `0xRRGGBB`,
 * **Pictures** — a program prepares pixels in its own memory, and `draw()` copies them to a part of the screen. Only a program in the foreground can do that. The text it prints meanwhile isn't lost: it appears when the program ends or calls `draw(0)`
 * **Cache** — the graphics processor doesn't see what is in the cores' caches, so this memory is mapped as not cacheable
 * **Kernel faults** — the report also appears on the screen
+
+### USB
+
+Three parts work on top of each other:
+
+1. **dwc2.c** makes the controller send and receive packets. It copies the data from and to RAM by itself. `usb_host.h` lists what it offers, and another controller's driver would have to offer the same
+2. **usb.c** finds out what is connected, gives each device an address, and does the same for what is behind a hub. It switches on hubs and keyboards, and leaves everything else alone
+3. **keyboard.c** gets a list of the keys that are down, and compares it with the one before. What is new becomes a character. It goes through the same queue as a byte from the serial port, so the rest of the OS sees no difference
+
+A kernel task does this. It asks the keyboards for news 100 times per second, because USB devices can't speak up by themselves.
 
 ### The SD Card
 

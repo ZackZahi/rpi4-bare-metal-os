@@ -13,6 +13,7 @@
 #include "tar.h"
 #include "monitor.h"
 #include "screen.h"
+#include "usb.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -237,6 +238,7 @@ void kernel_main(void) {
     }
 
     mount_card();
+    usb_init();
 
     uart_puts("\nReady!\n");
     while (1) {

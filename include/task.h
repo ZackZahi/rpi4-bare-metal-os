@@ -47,6 +47,7 @@ typedef struct task {
     const char *waiting_for;    // Shown by ps while blocked
     void *msg;                  // Message being sent or received while blocked
     unsigned int mutexes_held;
+    int urgent;                 // See task_start_service()
     int kill_pending;           // Killed, but still holding a mutex
     struct vm_space *space;     // Private memory if it is a process, or 0
     struct fs_files *files;     // Its open files and current folder if it is a process, or 0
@@ -70,6 +71,8 @@ void task_create(void (*entry_point)(void), const char *name);
 
 // Start a kernel task that isn't in the pool: it takes no slot, ps doesn't show it and nobody
 // can kill it. task: zeroed memory for it. It must never end.
+// If task->urgent is 1, it doesn't wait for a core when its sleep is over: it interrupts
+// another task. That is for drivers that must not be late, and never work for long.
 void task_start_service(task_t *task, void (*entry_point)(void), const char *name);
 
 // Start a process: a task that runs a program in user mode. path: an ELF file in

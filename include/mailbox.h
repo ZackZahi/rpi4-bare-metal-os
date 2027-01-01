@@ -5,6 +5,7 @@
 
 #define MAILBOX_BOARD_REVISION  0x00010002  // 1 number: the model, and how much RAM
 #define MAILBOX_ARM_MEMORY      0x00010005  // 2 numbers: start and size
+#define MAILBOX_SET_POWER       0x00028001  // 2 numbers: device, and bits: 0 = on, 1 = wait for it
 #define MAILBOX_CLOCK_RATE      0x00030002  // 2 numbers: clock (you fill it in) and rate
 
 // For the screen (screen.c). You fill in what you want, and the answer is what you got.

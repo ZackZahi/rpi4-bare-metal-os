@@ -196,6 +196,14 @@ void uart_rx_init(void) {
     *UART0_IMSC = UART_RX_INTS;
 }
 
+// A key from the serial port or a USB keyboard. The caller holds rx_lock.
+static void receive_key(unsigned char c) {
+    if (c == KEY_CTRL_C || c == CTRL_BACKSLASH)
+        foreground_ctrl_c(c, c == CTRL_BACKSLASH, &rx_queue);
+    else
+        msgq_send_from_irq(&rx_queue, &c);
+}
+
 // Emptying the FIFO is also what clears the interrupt. The lock is needed
 // because several cores can get here for the same key, and two of them reading
 // the FIFO at once would mix up the order.
@@ -210,13 +218,23 @@ void uart_handle_irq(void) {
             if (msgq_is_full(&rx_queue)) break;
             *UART0_IMSC = UART_RX_INTS;
         }
-        unsigned char c = *UART0_DR & 0xFF;
-        if (c == KEY_CTRL_C || c == CTRL_BACKSLASH)
-            foreground_ctrl_c(c, c == CTRL_BACKSLASH, &rx_queue);
-        else
-            msgq_send_from_irq(&rx_queue, &c);
+        receive_key(*UART0_DR & 0xFF);
     }
     spin_unlock(&rx_lock);
+}
+
+void uart_type(const char *keys, int count) {
+    unsigned long flags = spin_lock_irqsave(&rx_lock);
+    // Ctrl+C must always get through. It empties the queue if it stops a program.
+    int fits = rx_queue.count + count <= RX_QUEUE_SIZE;
+    for (int i = 0; i < count; i++)
+        if (fits || keys[i] == KEY_CTRL_C || keys[i] == CTRL_BACKSLASH)
+            receive_key(keys[i]);
+    spin_unlock_irqrestore(&rx_lock, flags);
+}
+
+int uart_input_waiting(void) {
+    return *(volatile unsigned int *)&rx_queue.count != 0;
 }
 
 // Read a character, sleeping until there is one

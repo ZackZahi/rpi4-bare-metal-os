@@ -12,6 +12,7 @@
 #include "mmu.h"
 #include "smp.h"
 #include "sync.h"
+#include "usb.h"
 
 #define LINE_MAX 128
 
@@ -206,6 +207,7 @@ static void cmd_help(void) {
     uart_puts("  pgalloc       Allocate a 4KB page\n");
     uart_puts("  pgfree A      Free the page at hex address A\n");
     uart_puts("  mmu           Show the MMU and cache configuration\n");
+    uart_puts("  usb           List the USB devices\n");
     uart_puts("  ps            List all tasks\n");
     uart_puts("  kill ID       End a task\n");
     uart_puts("  exit          Go back to the normal shell\n");
@@ -327,6 +329,7 @@ static void process_command(const char *cmd) {
     if (str_eq(cmd, "help"))    { cmd_help(); return; }
     if (str_eq(cmd, "ps"))      { cmd_ps(); return; }
     if (str_eq(cmd, "mmu"))     { mmu_dump_config(); return; }
+    if (str_eq(cmd, "usb"))     { usb_print_devices(); return; }
     if (str_eq(cmd, "mutex"))     { cmd_mutex(1); return; }
     if (str_eq(cmd, "mutex off")) { cmd_mutex(0); return; }
     if (str_eq(cmd, "queue"))     { cmd_queue(); return; }

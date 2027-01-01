@@ -23,6 +23,9 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/memory.o \
        $(BUILD_DIR)/mailbox.o \
        $(BUILD_DIR)/screen.o \
+       $(BUILD_DIR)/usb.o \
+       $(BUILD_DIR)/dwc2.o \
+       $(BUILD_DIR)/keyboard.o \
        $(BUILD_DIR)/font.o \
        $(BUILD_DIR)/mmu.o \
        $(BUILD_DIR)/vm.o \
@@ -107,6 +110,9 @@ USE_SDCARD = -drive file=$(SDCARD),if=sd,format=raw
 $(SDCARD):
 	python3 tools/make_sdcard.py $@
 
+# What you type in QEMU's window goes to this keyboard
+USE_KEYBOARD = -device usb-kbd
+
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
 # With "mon:", Ctrl+C goes to the OS. Without it, that would end QEMU, which now
@@ -118,6 +124,7 @@ run: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
 		$(USE_SDCARD) \
+		$(USE_KEYBOARD) \
 		-serial mon:stdio
 
 debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
@@ -127,6 +134,7 @@ debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
 		$(USE_SDCARD) \
+		$(USE_KEYBOARD) \
 		-serial mon:stdio \
 		-S -s
 

@@ -25,6 +25,9 @@
 //     back in, and an idle core gets an interrupt to pick it up right away.
 //   - Sleeping tasks are in a list sorted by wake-up time. Every core sets its
 //     timer to the first of those if that comes before its own tick.
+//   - An urgent task, such as the USB driver's, doesn't wait in line: when its sleep is
+//     over and no core is idle, the core that wakes it runs it at once. The task that
+//     was running there goes on right after it.
 //   - A core with nothing to run switches to its own idle task, which is
 //     never in the queue.
 //   - Switching task also switches to its page tables (vm.c). A process's
@@ -621,18 +624,24 @@ static void bury(task_t *task, remains_t *remains) {
 // lock is released, another core can safely resume prev.
 // If prev has ended, *remains is what the caller must free after releasing the
 // lock.
-static unsigned long switch_from(task_t *prev, unsigned long sp, remains_t *remains) {
+// interrupted: prev's turn isn't over, but an urgent task has to run
+static unsigned long switch_from(task_t *prev, unsigned long sp, int interrupted,
+                                 remains_t *remains) {
     unsigned int core = smp_core_id();
     task_t *idle = &idle_tasks[core];
 
     prev->sp = sp;
     prev->cpu = -1;
+    task_t *urgent = ready_queue.head && ready_queue.head->urgent ? ready_queue.head : 0;
 
     // Still RUNNING means it could go on, so it gets back in line. BLOCKED
     // tasks are already in the queue they wait in, and DEAD ones in none.
     if (prev->state == TASK_RUNNING) {
         prev->state = TASK_READY;
-        if (prev != idle)
+        // A task that was interrupted for an urgent one still has its turn
+        if (prev != idle && interrupted && urgent)
+            queue_insert(&ready_queue, &urgent->next, prev);
+        else if (prev != idle)
             queue_push(&ready_queue, prev);
     }
 
@@ -668,6 +677,14 @@ static void arm_timer(void) {
     timer_arm(sleep_list.head ? sleep_list.head->sleep_until : 0);
 }
 
+// Is there an urgent task that no idle core is about to run?
+static int urgent_needs_us(void) {
+    if (!ready_queue.head || !ready_queue.head->urgent) return 0;
+    for (int i = 0; i < NUM_CORES; i++)
+        if (idle_tasks[i].cpu >= 0 && core_kicked[i]) return 0;
+    return 1;
+}
+
 // From an interrupt: a tick, a sleeping task that is due, or another core
 // asking us to look for work
 unsigned long schedule_irq(unsigned long sp, int quantum_over) {
@@ -680,8 +697,9 @@ unsigned long schedule_irq(unsigned long sp, int quantum_over) {
     core_kicked[core] = 0;
 
     // Let a running task finish its quantum, unless it was just killed
-    if (quantum_over || prev == &idle_tasks[core] || prev->state == TASK_DEAD)
-        sp = switch_from(prev, sp, &remains);
+    int leave = quantum_over || prev == &idle_tasks[core] || prev->state == TASK_DEAD;
+    if (leave || urgent_needs_us())
+        sp = switch_from(prev, sp, !leave, &remains);
 
     arm_timer();
     spin_unlock(&scheduler_lock);
@@ -692,7 +710,7 @@ unsigned long schedule_irq(unsigned long sp, int quantum_over) {
 // From sched_switch() in vectors.S
 unsigned long sched_switch_c(unsigned long sp) {
     remains_t remains = { 0, 0 };
-    sp = switch_from(get_current_task(), sp, &remains);
+    sp = switch_from(get_current_task(), sp, 0, &remains);
     arm_timer();
     spin_unlock(&scheduler_lock);
     free_remains(&remains);
@@ -729,7 +747,8 @@ void sched_block(task_queue_t *queue, const char *waiting_for) {
 
 void sched_wake(task_t *task) {
     task->state = TASK_READY;
-    queue_push(&ready_queue, task);
+    if (task->urgent) queue_insert(&ready_queue, &ready_queue.head, task);
+    else              queue_push(&ready_queue, task);
 
     // Find an idle core for it. That can be this one: it is in an interrupt, or just
     // left a task that ended. If all are busy, the task waits for the next core to
