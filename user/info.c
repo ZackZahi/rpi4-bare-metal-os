@@ -17,5 +17,9 @@ int main(void) {
     printf("Max tasks: %lu\n", info.max_tasks);
     printf("Memory: %lu MB free / %lu MB total\n",
            info.pages_free * info.page_size / mb, info.pages * info.page_size / mb);
+    screen_info_t screen;
+    if (screen_info(&screen) == 0)
+        printf("Screen: %u x %u pixels, %u x %u characters\n",
+               screen.width, screen.height, screen.columns, screen.rows);
     return 0;
 }

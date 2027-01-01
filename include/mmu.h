@@ -6,6 +6,7 @@
 // Memory attributes:
 //   - Normal (cacheable, write-back) for RAM
 //   - Device-nGnRnE for MMIO (UART, GIC, timers, etc.)
+//   - Normal, not cacheable, for the screen
 
 #ifndef MMU_H
 #define MMU_H
@@ -47,8 +48,11 @@
 // Our MAIR indices:
 //   0 = Device-nGnRnE (0x00)
 //   1 = Normal, cacheable, write-back (0xFF)
+//   2 = Normal, not cacheable (0x44): whoever reads the RAM without our cache, such as the
+//       graphics processor, sees what we write. Faster than Device.
 #define MT_DEVICE       0
 #define MT_NORMAL       1
+#define MT_UNCACHED     2
 
 // Entry that points to a next-level table
 #define TABLE_ENTRY     (PT_VALID | PT_TABLE)

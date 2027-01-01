@@ -68,6 +68,10 @@ void scheduler_init(void);                      // Core 0, before IRQs are on
 void scheduler_init_core(unsigned int core_id);  // Each secondary core
 void task_create(void (*entry_point)(void), const char *name);
 
+// Start a kernel task that isn't in the pool: it takes no slot, ps doesn't show it and nobody
+// can kill it. task: zeroed memory for it. It must never end.
+void task_start_service(task_t *task, void (*entry_point)(void), const char *name);
+
 // Start a process: a task that runs a program in user mode. path: an ELF file in
 // the filesystem. It is copied to private memory (see vm.h), which is freed when
 // the process ends, so the file can change or go away in the meantime.

@@ -18,6 +18,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
 * ✅ **SD card** — a FAT32 card is the folder `/sd`. Files there stay when the power is off, and any computer can read them
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
+* ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
 * ✅ **ARM Generic Timer** — 100ms tick, SMP-safe
@@ -53,7 +54,9 @@ rpi4-bare-metal-os/
 │       ├── task.c          - Task scheduler (preemptive round-robin, sleep)
 │       ├── sync.c          - Mutexes and message queues
 │       ├── memory.c        - Page allocator + kmalloc heap
-│       ├── mailbox.c       - Asks the firmware how much RAM there is, and for clock rates
+│       ├── mailbox.c       - Asks the firmware how much RAM there is, for clock rates and for a screen
+│       ├── screen.c        - Text and pictures on the HDMI port
+│       ├── font.c          - The letters for that
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
@@ -73,6 +76,7 @@ rpi4-bare-metal-os/
 │   ├── ls.c, cat.c, write.c, note.c, copy.c, touch.c, rm.c, mkdir.c, rmdir.c
 │   ├── grep.c, head.c, sort.c, wc.c, more.c - For the output of other programs
 │   ├── info.c, time.c, mem.c, disk.c, cpus.c, top.c - Show what the system is doing
+│   ├── mandel.c, bounce.c  - Draw on the screen
 │   ├── repeat.c, together.c, burn.c - Start other programs
 │   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c, heaptest.c
 ├── include/
@@ -85,6 +89,8 @@ rpi4-bare-metal-os/
 │   ├── sync.h
 │   ├── memory.h
 │   ├── mailbox.h
+│   ├── screen.h
+│   ├── font.h
 │   ├── mmu.h
 │   ├── vm.h
 │   ├── syscall.h
@@ -125,7 +131,7 @@ This launches QEMU with 4 cores (`-smp 4`). You should see:
 ========================================
 
 Initializing memory...
-  1967 MB to use
+  1966 MB to use
 Initializing MMU...
   MMU enabled! Identity-mapped with caches on.
 Initializing filesystem...
@@ -136,7 +142,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  33 files
+  35 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
 
@@ -147,6 +153,16 @@ rpi4:/> _
 ```
 
 Press `Ctrl+A` then `X` to exit QEMU.
+
+QEMU also opens a window. That is the screen, and it shows the same text. Type in the terminal, not in that window: the OS has no USB keyboard driver, so its only keyboard is the serial port.
+
+## The Screen
+
+On a Pi 4, connect the display to the HDMI port next to the USB-C port. The OS uses 1280 x 720 pixels, which is 160 x 45 characters, and the firmware scales that to the display.
+
+To see a program draw, try `mandel` (the Mandelbrot set: move with the arrow keys, zoom with `+` and `-`, stop with `q`) or `bounce`. When it ends, the text is back.
+
+Text can have colors, with the usual escape sequences: `printf("\033[31mred\033[0m")`. Only ASCII characters can be shown. Others, like é, appear as a box.
 
 ## SD Card
 
@@ -268,6 +284,8 @@ There are no variables, `if` or loops yet.
 | `together NAMES` | Run programs at the same time, and tell how each one ended |
 | `together private private` | Show that two processes can use the same address |
 | `fault`, `snoop` | Break the rules, and get stopped |
+| `mandel` | Travel through the Mandelbrot set on the screen |
+| `bounce` | Balls on the screen, until you press a key |
 | `heaptest [ROUNDS]` | Test `malloc()`, `realloc()` and `free()` with random sizes |
 
 ### The Kernel's Own Console
@@ -304,7 +322,8 @@ CPU: ARM Cortex-A72 (ARMv8-A) x 4 cores
 Timer: 62500000 Hz
 Scheduler: preemptive round-robin on all cores (100ms quantum)
 Max tasks: 16
-Memory: 1966 MB free / 1967 MB total
+Memory: 1965 MB free / 1966 MB total
+Screen: 1280 x 720 pixels, 160 x 45 characters
 
 rpi4:/> burn
 Started 3 tasks in the background (see cpus and top)
@@ -372,7 +391,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a 16KB stack at the very end.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info` and `resize_heap`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info` and `draw`
 * **Errors** — a call that fails returns a number below 0 that says why, such as `ERR_NOT_FOUND` (`include/syscall.h` has the list). `error_text()` turns it into text, so programs can say `can't open x: there is no such file or folder`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
@@ -395,6 +414,15 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Heap** — `resize_heap()` makes it bigger or smaller at its end, in pages of 4KB. A process can't take the last 4MB of RAM, so there is always enough left to run a command
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults. If that is more than 1MB, a kernel task, the cleaner, does it, so that no core is kept from other work. Whoever needs that memory waits for it
 * **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
+
+### The Screen's Memory
+
+The firmware gives the kernel a framebuffer: memory with one number, `0xRRGGBB`, for each pixel. What is written there appears on the display.
+
+* **Text** — every character for the serial port also goes to `screen.c`. That only notes which character is where, because interrupts are off at that moment. A kernel task draws what has changed, up to 50 times per second. So a lot of output doesn't have to wait for the drawing
+* **Pictures** — a program prepares pixels in its own memory, and `draw()` copies them to a part of the screen. Only a program in the foreground can do that. The text it prints meanwhile isn't lost: it appears when the program ends or calls `draw(0)`
+* **Cache** — the graphics processor doesn't see what is in the cores' caches, so this memory is mapped as not cacheable
+* **Kernel faults** — the report also appears on the screen
 
 ### The SD Card
 
@@ -441,7 +469,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 | after the kernel | 32KB per GB of RAM | Bitmap of the page allocator |
 | up to `~0x3B400000` | ~930MB | Page allocator + heap. The firmware says where it ends |
 | `0x08000000` | up to 16MB | `programs.tar`, read once at boot. Not handed out |
-| `~0x3B400000 - 0x3FFFFFFF` | ~76MB | The graphics processor's |
+| `~0x3B400000 - 0x3FFFFFFF` | ~76MB | The graphics processor's, with the screen in it |
 | `0x40000000 - 0xFBFFFFFF` | up to 3GB | Page allocator, on boards with 2GB or more |
 | `0x100000000 - 0x1FFFFFFFF` | 4GB | Page allocator, on boards with 8GB |
 | `0x8000000000+` | — | Private memory, different in each process |
@@ -455,6 +483,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * 4KB granule, 48-bit virtual address space
 * 2MB and 1GB block descriptors for the kernel (16KB of page tables), 4KB pages for process memory
 * RAM: Normal memory, write-back cacheable, inner shareable
+* Screen: Normal memory, not cacheable
 * Devices: Device-nGnRnE, outer shareable
 * Identity mapped (VA == PA)
 
@@ -464,6 +493,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * **CPU**: Cortex-A72 × 4 cores
 * **Execution Level**: EL1 for the kernel (drops from EL2 at boot), EL0 for programs
 * **UART**: PL011, 115200 baud, 8N1
+* **Screen**: 1280 x 720, 32 bits per pixel. The font is [Spleen](https://github.com/fcambus/spleen) 8x16 (BSD license, in `font.c`)
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 16 tasks
 * **Memory**: all RAM of the board (QEMU has 2GB), 4KB pages, 256KB kmalloc heap

@@ -8,6 +8,7 @@
 //
 // Memory map:
 //   0x00000000 - 0x3FFFFFFF  : RAM (1GB) — Normal, cacheable
+//     The screen is near the end of that, and not cacheable (screen.c)
 //   0x40000000 - 0xFBFFFFFF  : RAM, as far as the board has it. The rest is unmapped
 //   0xFC000000 - 0xFFFFFFFF  : Peripherals — Device memory
 //     0xFE000000 : BCM2711 peripherals (UART, GPIO, etc.)
@@ -31,6 +32,7 @@
 
 #include "mmu.h"
 #include "memory.h"
+#include "screen.h"
 #include "uart.h"
 
 #define GB              (1UL << 30)
@@ -40,6 +42,7 @@
 // Convenience macros for block descriptors
 #define BLOCK_DEVICE    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_DEVICE) | PT_OSH | PT_AP_RW_EL1 | PT_PXN | PT_UXN)
 #define BLOCK_NORMAL    (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_NORMAL) | PT_ISH | PT_AP_RW_EL1 | PT_UXN)
+#define BLOCK_UNCACHED  (PT_VALID | PT_BLOCK | PT_AF | PT_ATTR(MT_UNCACHED) | PT_ISH | PT_AP_RW_EL1 | PT_PXN | PT_UXN)
 
 // ---- Page tables (16KB-aligned, in BSS) ----
 // Using __attribute__((aligned)) puts them in BSS with proper alignment
@@ -85,6 +88,14 @@ void mmu_init(void) {
         l2_ram_table[i] = phys | BLOCK_NORMAL;
     }
 
+    // The screen. The blocks are bigger than that, but what else is in them also belongs to
+    // the graphics processor, and we never use it.
+    unsigned long screen;
+    unsigned long screen_size = screen_memory(&screen);
+    for (unsigned long phys = screen & ~(BLOCK_SIZE - 1); phys < screen + screen_size;
+         phys += BLOCK_SIZE)
+        l2_ram_table[phys / BLOCK_SIZE] = phys | BLOCK_UNCACHED;
+
     // ---- L2 Device table: map 0xFC000000 - 0xFFFFFFFF as Device ----
     // This covers all BCM2711 peripherals, ARM local periphs, GIC
     for (unsigned long phys = DEVICES_START; phys < 4 * GB; phys += BLOCK_SIZE)
@@ -111,8 +122,10 @@ void mmu_init(void) {
     // ---- Configure MAIR_EL1 (Memory Attribute Indirection Register) ----
     // Attr0 = 0x00: Device-nGnRnE
     // Attr1 = 0xFF: Normal, Write-Back, Read-Allocate, Write-Allocate (inner+outer)
+    // Attr2 = 0x44: Normal, Non-cacheable (inner+outer)
     unsigned long mair = (0x00UL << (MT_DEVICE * 8)) |
-                         (0xFFUL << (MT_NORMAL * 8));
+                         (0xFFUL << (MT_NORMAL * 8)) |
+                         (0x44UL << (MT_UNCACHED * 8));
     asm volatile("msr mair_el1, %0" :: "r"(mair));
 
     // ---- Configure TCR_EL1 (Translation Control Register) ----
@@ -239,6 +252,9 @@ void mmu_dump_config(void) {
     uart_puts("    Attr1:  0x");
     uart_put_hex((mair >> 8) & 0xFF);
     uart_puts(" (Normal)\n");
+    uart_puts("    Attr2:  0x");
+    uart_put_hex((mair >> 16) & 0xFF);
+    uart_puts(" (Normal, not cacheable)\n");
 
     uart_puts("  TTBR0_EL1: ");
     uart_put_hex(ttbr0);
@@ -247,6 +263,15 @@ void mmu_dump_config(void) {
     // Show mapping summary
     uart_puts("\nMemory map:\n");
     uart_puts("  0x00000000-0x3FFFFFFF  RAM    (Normal, cacheable)\n");
+    unsigned long screen;
+    unsigned long screen_size = screen_memory(&screen);
+    if (screen_size) {
+        uart_puts("  ");
+        uart_put_hex(screen);
+        uart_puts("-");
+        uart_put_hex(screen + screen_size - 1);
+        uart_puts("  Screen, in there (Normal, not cacheable)\n");
+    }
     const memory_range_t *ram;
     for (int i = 1; (ram = memory_get_range(i)); i++) {
         uart_puts("  ");

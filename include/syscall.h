@@ -56,6 +56,10 @@
                         //   rounded up to whole pages. New memory is zeroed. Returns the address
                         //   where it starts, which never changes. For programs, malloc() does
                         //   this.
+#define SYS_SCREEN  24  // screen_info(info): fills in a screen_info_t. Returns 0.
+#define SYS_DRAW    25  // draw(area): copies pixels to a part of the screen, and returns 0. Only in
+                        //   the foreground. From then on the screen shows what the process
+                        //   draws instead of text, until it ends or calls draw(0).
 
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
@@ -75,11 +79,12 @@
 #define ERR_TOO_BIG         (-15)   // The file, or what has to fit somewhere
 #define ERR_CARD            (-16)   // There is no SD card, or reading or writing it failed
 #define ERR_PIPE            (-17)   // Nobody reads from this pipe any more
-#define ERR_KEYBOARD        (-18)   // The process is in the background
+#define ERR_KEYBOARD        (-18)   // The process is in the background, so it can't draw either
 #define ERR_NOT_PROGRAM     (-19)   // Not a file that spawn() can start
 #define ERR_TOO_MANY_TASKS  (-20)   // In total, or that this process didn't wait for
 #define ERR_NO_TASK         (-21)   // No such task, or for wait(): not one that we started
 #define ERR_NOT_ALLOWED     (-22)   // Such as ending the kernel's own task
+#define ERR_SCREEN          (-23)   // There is no screen
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
@@ -91,7 +96,8 @@
 
 // The numbers (fd) that are open from the start. They are the serial port, unless
 // whoever started the program chose a file or a pipe (SPAWN_FILES). A program gives
-// them on to those that it starts. Files get higher numbers.
+// them on to those that it starts. Files get higher numbers. What is written to the
+// serial port also appears on the screen.
 #define FD_KEYBOARD 0   // read() waits for a whole line. Only in the foreground.
 #define FD_OUTPUT   1
 #define FD_ERRORS   2   // For messages that should be seen even if FD_OUTPUT is a file
@@ -185,6 +191,22 @@ typedef struct {
     unsigned long size;
     unsigned long free;
 } disk_info_t;
+
+// The screen, from screen_info(). Text uses the same screen.
+typedef struct {
+    unsigned int width, height;     // In pixels
+    unsigned int columns, rows;     // In characters
+} screen_info_t;
+
+// For draw(): a part of the screen, and what goes there. It must fit on the screen.
+typedef struct {
+    unsigned int x, y;              // Its top left corner. 0, 0 is that of the screen.
+    unsigned int width, height;
+    const unsigned int *pixels;     // Each is 0xRRGGBB. The first one is the top left.
+    unsigned int stride;            // Pixels from one line to the next in there. If you only
+                                    // have these, that is the width. Use more to take
+                                    // a part of a bigger picture.
+} screen_area_t;
 
 #ifndef USER_PROGRAM
 

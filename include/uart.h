@@ -6,7 +6,7 @@
 // Initialize UART
 void uart_init(void);
 
-// Output functions
+// Output functions. All of it also appears on the screen, if there is one (screen.h).
 void uart_putc(unsigned char c);
 void uart_puts(const char* str);
 void uart_put_hex(unsigned long value);

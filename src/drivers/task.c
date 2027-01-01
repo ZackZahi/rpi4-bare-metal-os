@@ -55,6 +55,7 @@
 #include "fs.h"
 #include "elf.h"
 #include "sync.h"
+#include "screen.h"
 
 _Static_assert((int)STATE_READY == TASK_READY && (int)STATE_RUNNING == TASK_RUNNING &&
                (int)STATE_WAITING == TASK_BLOCKED, "programs see the state as a number");
@@ -273,11 +274,7 @@ void scheduler_init(void) {
     init_idle_task(0);
     init_task_trapframe(&idle_tasks[0], idle_loop, 0);
 
-    cleaner.task.state = TASK_READY;
-    cleaner.task.cpu = -1;
-    strcpy_local(cleaner.task.name, "cleaner");
-    init_task_trapframe(&cleaner.task, cleaner_loop, 0);
-    queue_push(&ready_queue, &cleaner.task);
+    task_start_service(&cleaner.task, cleaner_loop, "cleaner");
 }
 
 // Adopt a secondary core's current context as its idle task
@@ -449,6 +446,15 @@ void task_create(void (*entry_point)(void), const char *name) {
     }
 }
 
+void task_start_service(task_t *task, void (*entry_point)(void), const char *name) {
+    strcpy_local(task->name, name);
+    task->cpu = -1;
+    init_task_trapframe(task, entry_point, 0);
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    sched_wake(task);
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+
 // Free what a process had. Not while holding scheduler_lock.
 static void free_remains(remains_t *r) {
     if (r->space && r->space->pages > CLEANER_PAGES) {
@@ -607,6 +613,7 @@ static void bury(task_t *task, remains_t *remains) {
     if (!remains->space) return;    // Not a process
     tell_parent(task);
     return_keyboard(task);
+    screen_release(task->id);
 }
 
 // Leave prev, whose registers are saved at sp, and pick what this core runs
@@ -953,6 +960,7 @@ process_end_t process_wait_foreground(void) {
             task->end = (process_end_t){ END_FAULT, 0 };
             tell_parent(task);
             return_keyboard(task);
+            screen_release(task->id);
             task->job = NO_JOB;
             task->lender = 0;
         }

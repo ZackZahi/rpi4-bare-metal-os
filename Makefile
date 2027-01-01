@@ -22,6 +22,8 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/sync.o \
        $(BUILD_DIR)/memory.o \
        $(BUILD_DIR)/mailbox.o \
+       $(BUILD_DIR)/screen.o \
+       $(BUILD_DIR)/font.o \
        $(BUILD_DIR)/mmu.o \
        $(BUILD_DIR)/vm.o \
        $(BUILD_DIR)/syscall.o \

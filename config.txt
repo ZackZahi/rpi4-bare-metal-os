@@ -12,5 +12,10 @@ initramfs programs.tar 0x08000000
 
 # Serial console: PL011 on GPIO 14 (TX) and 15 (RX), 115200 baud
 enable_uart=1
+
+# Screen on HDMI. Use the whole display, without a black border, and switch the port on
+# even if the display isn't found at power-on.
+disable_overscan=1
+hdmi_force_hotplug=1
 init_uart_clock=48000000
 dtoverlay=disable-bt

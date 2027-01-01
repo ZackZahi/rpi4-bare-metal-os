@@ -248,7 +248,12 @@ void vm_copy(vm_space_t *dst_space, void *dst,
         if (chunk > src_left) chunk = src_left;
         if (chunk > size) chunk = size;
 
-        for (unsigned long i = 0; i < chunk; i++)
+        // 8 bytes at a time is a lot faster, but only works for aligned addresses
+        unsigned long i = 0;
+        if ((((unsigned long)to | (unsigned long)from) & 7) == 0)
+            for (; i + 8 <= chunk; i += 8)
+                *(unsigned long *)(to + i) = *(const unsigned long *)(from + i);
+        for (; i < chunk; i++)
             to[i] = from[i];
         d += chunk;
         s += chunk;

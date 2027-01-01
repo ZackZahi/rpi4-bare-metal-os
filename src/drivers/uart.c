@@ -1,6 +1,7 @@
 // uart.c - UART driver for Raspberry Pi 4
 
 #include "uart.h"
+#include "screen.h"
 #include "smp.h"
 #include "sync.h"
 
@@ -109,12 +110,13 @@ void uart_lock_abandon(void) {
     spin_unlock(&tx_lock);
 }
 
-// Send a character via UART
+// Send a character via UART, and show it on the screen
 void uart_putc(unsigned char c) {
     uart_lock();
     // Wait for UART to become ready to transmit
     while(*UART0_FR & UART_FR_TXFF) { }
     *UART0_DR = c;
+    screen_putc(c);
     uart_unlock();
 }
 

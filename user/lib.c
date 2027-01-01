@@ -125,11 +125,12 @@ const char *error_text(long error) {
         [-ERR_TOO_BIG]        = "that is too big",
         [-ERR_CARD]           = "there is no SD card, or it can't be used",
         [-ERR_PIPE]           = "nobody reads the pipe any more",
-        [-ERR_KEYBOARD]       = "a program in the background can't use the keyboard",
+        [-ERR_KEYBOARD]       = "a program in the background can't use the keyboard, or draw",
         [-ERR_NOT_PROGRAM]    = "it is not a program that can run here",
         [-ERR_TOO_MANY_TASKS] = "there are too many tasks (see ps and kill)",
         [-ERR_NO_TASK]        = "there is no such task",
         [-ERR_NOT_ALLOWED]    = "that is not allowed",
+        [-ERR_SCREEN]         = "there is no screen",
     };
     unsigned long i = -error;       // Huge if error isn't below 0
     return i > 0 && i < sizeof(texts) / sizeof(texts[0]) ? texts[i] : "unknown error";

@@ -20,6 +20,7 @@
 #include "timer.h"
 #include "smp.h"
 #include "pipe.h"
+#include "screen.h"
 
 _Static_assert(SYSTEM_CORES == NUM_CORES, "programs need to see every core");
 
@@ -350,6 +351,24 @@ static long sys_disk(unsigned long user_info) {
     return vm_copy_to_user(user_info, &info, sizeof(info));
 }
 
+static long sys_screen(unsigned long user_info) {
+    screen_info_t info;
+    int error = screen_get_info(&info);
+    if (error) return error;
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
+static long sys_draw(unsigned long user_area) {
+    if (user_area == 0) {
+        screen_release(get_current_task()->id);
+        return 0;
+    }
+    if (!task_is_foreground()) return ERR_KEYBOARD;
+    screen_area_t area;
+    if (vm_copy_from_user(&area, user_area, sizeof(area)) != 0) return ERR_ADDRESS;
+    return screen_draw(&area);
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c,
                        unsigned long d) {
     switch (number) {
@@ -377,6 +396,8 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_KIND:   return sys_kind(a);
         case SYS_DISK:   return sys_disk(a);
         case SYS_HEAP:   return sys_heap(a);
+        case SYS_SCREEN: return sys_screen(a);
+        case SYS_DRAW:   return sys_draw(a);
         default:         return ERR_ARGUMENT;
     }
 }

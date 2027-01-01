@@ -75,6 +75,10 @@ static inline void *resize_heap(unsigned long size) {
 }
 static inline int make_pipe(int fds[2])      { return syscall(SYS_PIPE, (long)fds, 0, 0); }
 static inline int fd_kind(int fd)            { return syscall(SYS_KIND, fd, 0, 0); }
+static inline int screen_info(screen_info_t *info) {
+    return syscall(SYS_SCREEN, (long)info, 0, 0);
+}
+static inline int draw(const screen_area_t *area) { return syscall(SYS_DRAW, (long)area, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
 static inline int getpid(void)               { return syscall(SYS_GETPID, 0, 0, 0); }
 static inline void yield(void)               { syscall(SYS_YIELD, 0, 0, 0); }

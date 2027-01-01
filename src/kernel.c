@@ -12,6 +12,7 @@
 #include "syscall.h"
 #include "tar.h"
 #include "monitor.h"
+#include "screen.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -108,6 +109,7 @@ void fatal_exception_c(unsigned long vector, unsigned long sp, unsigned long lr)
     uart_puts("\n  LR:   ");
     uart_put_hex(lr);
     uart_puts("\nCore halted.\n");
+    screen_show_fatal();
     uart_lock_abandon();
 }
 
@@ -174,6 +176,7 @@ static void mount_card(void) {
 
 void kernel_main(void) {
     uart_init();
+    screen_init();      // Early, so that it shows everything
 
     uart_puts("\033[2J\033[H");
     uart_puts("\n");
@@ -218,6 +221,7 @@ void kernel_main(void) {
 
     uart_puts("Enabling IRQs...\n");
     asm volatile("msr daifclr, #2");
+    screen_start_task();
 
     // The filesystem's mutex needs the scheduler, so this can't be earlier
     uart_puts("Unpacking programs.tar...\n");
