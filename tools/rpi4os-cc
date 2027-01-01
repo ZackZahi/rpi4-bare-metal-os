@@ -1,0 +1,56 @@
+#!/bin/sh
+# rpi4os-cc - GCC for programs that run on the Raspberry Pi 4 OS, with the whole C library
+#
+#   tools/rpi4os-cc hello.c -o hello
+#
+# It takes the same options as gcc. Programs that come with a configure script want it as
+# their compiler: CC=/path/to/tools/rpi4os-cc ./configure --host=aarch64-elf
+#
+# ARMGNU is the start of the names of the cross compiler's programs, as in the Makefile. The
+# library must be there: `make libc` makes it. The stack is 1 MB. For another size:
+# -Wl,-z,stack-size=BYTES
+
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd)
+lib=$root/libc/build/lib
+
+if [ -z "$ARMGNU" ]; then
+    for ARMGNU in aarch64-elf aarch64-none-elf aarch64-linux-gnu; do
+        command -v "$ARMGNU-gcc" >/dev/null 2>&1 && break
+    done
+fi
+gcc=$ARMGNU-gcc
+
+if [ ! -f "$lib/libc.a" ]; then
+    echo "rpi4os-cc: the C library isn't there yet. Run 'make libc' in $root" >&2
+    exit 1
+fi
+
+# Without one of these options, gcc also links. Without a file, it only shows something.
+link=1 files=0 skip=0
+for option in "$@"; do
+    if [ $skip = 1 ]; then skip=0; continue; fi
+    case $option in
+        -c|-S|-E|-M|-MM|-fsyntax-only) link=0 ;;
+        -o|-x|-I|-D|-U|-L|-include|-isystem|-MF|-MT|-MQ|-Xlinker) skip=1 ;;
+        -) files=1 ;;
+        -*) ;;
+        *) files=1 ;;
+    esac
+done
+[ $files = 1 ] || link=0
+
+# -nostdinc: the headers are musl's, and after those a few of GCC's own, such as
+# stdatomic.h. Some cross compilers are made for Linux, and this isn't that.
+set -- -mcpu=cortex-a72 -mno-outline-atomics -fno-pie \
+    -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+    -D__unix__=1 -D__unix=1 -D__rpi4os__=1 "$@" \
+    -nostdinc -isystem "$root/libc/build/include" \
+    -isystem "$("$gcc" -print-file-name=include)"
+
+if [ $link = 1 ]; then
+    set -- -static -no-pie -nostdlib -T "$root/libc/program.ld" -Wl,-z,max-page-size=4096 -Wl,-z,separate-code \
+        -Wl,-z,stack-size=1048576 -Wl,--build-id=none "$lib/crt1.o" "$lib/crti.o" -L"$lib" "$@" \
+        -Wl,--start-group -lc -lgcc -Wl,--end-group "$lib/crtn.o"
+fi
+exec "$gcc" "$@"

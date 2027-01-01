@@ -58,6 +58,19 @@ USER_LIB = lib malloc math
 USER_PROGRAMS = $(filter-out $(USER_LIB),$(patsubst $(USER_DIR)/%.c,%,$(wildcard $(USER_DIR)/*.c)))
 USER_ELFS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.elf)
 
+# Programs with the whole C library (see libc/libc.mk): every .c file in programs/. The first
+# time, `make` has to download that library. `make C_LIBRARY=no` leaves these out.
+C_LIBRARY = yes
+.DEFAULT_GOAL = all
+include libc/libc.mk
+
+C_DIR = programs
+C_BUILD = $(BUILD_DIR)/programs
+ifeq ($(C_LIBRARY),yes)
+C_PROGRAMS = $(patsubst $(C_DIR)/%.c,%,$(wildcard $(C_DIR)/*.c))
+endif
+C_ELFS = $(C_PROGRAMS:%=$(C_BUILD)/%.elf)
+
 PROGRAMS_TAR = programs.tar
 PROGRAMS_TAR_ADDR = 0x08000000
 ROOTFS = $(BUILD_DIR)/rootfs
@@ -67,7 +80,7 @@ ELF = kernel8.elf
 
 all: $(BUILD_DIR) $(TARGET) $(PROGRAMS_TAR)
 
-$(BUILD_DIR) $(USER_BUILD):
+$(BUILD_DIR) $(USER_BUILD) $(C_BUILD):
 	mkdir -p $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
@@ -92,18 +105,21 @@ $(USER_BUILD)/lib.a: $(USER_LIB:%=$(USER_BUILD)/%.o)
 $(USER_BUILD)/%.elf: $(USER_BUILD)/%.o $(USER_BUILD)/start.o $(USER_BUILD)/lib.a $(USER_DIR)/user.ld
 	$(ARMGNU)-ld -z max-page-size=4096 -T $(USER_DIR)/user.ld -o $@ $(filter %.o %.a,$^)
 
-# The .elf files in build/user have the symbols for debugging. The copies in the
+$(C_ELFS): $(C_BUILD)/%.elf: $(C_DIR)/%.c $(LIBC) libc/program.ld tools/rpi4os-cc | $(C_BUILD)
+	ARMGNU=$(ARMGNU) tools/rpi4os-cc -Wall -O2 $< -o $@
+
+# The .elf files in build/user and build/programs have the symbols for debugging. The copies in the
 # archive don't. COPYFILE_DISABLE keeps macOS from adding files of its own.
-$(PROGRAMS_TAR): $(USER_ELFS)
+$(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS)
 	rm -rf $(ROOTFS)
 	mkdir -p $(ROOTFS)/bin
-	for p in $(USER_PROGRAMS); do \
-		$(ARMGNU)-strip -o $(ROOTFS)/bin/$$p $(USER_BUILD)/$$p.elf || exit 1; \
+	for p in $(USER_ELFS) $(C_ELFS); do \
+		$(ARMGNU)-strip -o $(ROOTFS)/bin/$$(basename $$p .elf) $$p || exit 1; \
 	done
 	COPYFILE_DISABLE=1 tar --format=ustar -cf $@ -C $(ROOTFS) bin
 
 # Keep the .o files of the programs too
-.SECONDARY:
+.SECONDARY: $(USER_ELFS:.elf=.o) $(USER_BUILD)/start.o
 
 $(ELF): $(OBJS) linker.ld
 	$(ARMGNU)-ld -T linker.ld -o $(ELF) $(OBJS)

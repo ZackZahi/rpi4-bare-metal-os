@@ -639,9 +639,11 @@ static int finish_program(stage_t *stage) {
     stage->status = end.reason == END_EXIT ? end.code : 1;
     if (end.reason == END_CTRL_C) return 1;
     // The kernel has already described a fault. With exit code 1, the program
-    // itself has said what went wrong.
+    // itself has said what went wrong. 141 is from the C library, and normal: nobody reads
+    // the pipe any more, as in "tree / | head 3".
     if (end.reason == END_KILLED ||
-        (interactive && end.reason == END_EXIT && end.code != 0 && end.code != 1)) {
+        (interactive && end.reason == END_EXIT && end.code != 0 && end.code != 1 &&
+         end.code != 141)) {
         char text[END_TEXT_MAX];
         print_error("[%s %d] %s\n", stage->words[0], stage->id, end_text(&end, text));
     }

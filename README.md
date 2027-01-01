@@ -14,6 +14,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. The shell is one of them
 * ✅ **Memory on demand** — programs have `malloc()`, `calloc()`, `realloc()` and `free()`, up to all the RAM there is
 * ✅ **Floating point for programs** — `float`, `double` and SIMD, `printf("%.2f")`, and functions such as `sin()` and `log()`
+* ✅ **C library** — [musl](https://musl.libc.org), so that existing C programs such as Lua can be built for this OS
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -37,6 +38,8 @@ brew install qemu
 ```
 
 `make run` also uses `python3`, once, to make an SD card for QEMU. macOS has it if you have `make`.
+
+The first `make` downloads the C library (1MB) from musl.libc.org with `curl`, checks that it is the right file, and builds it. That takes less than a minute, and `make clean` keeps the result. `make C_LIBRARY=no` leaves it out, with the programs that need it.
 
 ## Project Structure
 
@@ -114,6 +117,13 @@ rpi4-bare-metal-os/
 │   ├── pipe.h
 │   ├── tar.h
 │   └── smp.h
+├── programs/               - Programs that use the whole C library: tree.c, libctest.c
+├── libc/
+│   ├── libc.mk             - Gets and builds musl, in libc/build/
+│   ├── port/               - What musl needs for this OS. These files go over musl's own
+│   ├── patches/            - Corrections from musl's authors since the release
+│   └── program.ld          - Linker script for programs with the C library
+├── tools/rpi4os-cc         - GCC for programs with the C library
 ├── tools/make_sdcard.py    - Makes an empty SD card for QEMU
 ├── sdcard.img              - That card, with your files (not in git)
 ├── build/                  - Build artifacts
@@ -282,6 +292,7 @@ There are no variables, `if` or loops yet.
 | `copy FROM TO` | Copy a file |
 | `mv FROM TO` | Rename a file or folder, or move it into the folder TO |
 | `touch FILES` | Create empty files |
+| `tree [FOLDER]` | Show everything in a folder, and in the folders in there |
 | `rm PATHS` | Delete files and empty folders |
 | `mkdir FOLDERS`, `rmdir FOLDERS` | Create folders, or delete empty ones |
 
@@ -316,6 +327,7 @@ There are no variables, `if` or loops yet.
 | `bounce` | Balls on the screen, until you press a key |
 | `heaptest [ROUNDS]` | Test `malloc()`, `realloc()` and `free()` with random sizes |
 | `calc 'SUM'` | Calculator, such as `calc '2 * (sin(0.5) + 1.25)'`. It knows `+ - * / ( ) pi sqrt sin cos exp log` |
+| `libctest` | Test the C library. `libctest keys` and `libctest ctrlc` are for the keyboard |
 | `floattest [PROGRAMS [SECONDS]]` | Test that programs don't change each other's floating point numbers |
 
 ### The Kernel's Own Console
@@ -520,7 +532,35 @@ To run `NAME`, the kernel reads `/bin/NAME`, an ELF file as the linker wrote it.
 
 The file isn't trusted: a broken one, or one for another processor, gives an error. Programs have to be linked at a fixed address in private memory (`user/user.ld` does that), without shared libraries.
 
+### The C Library
+
+There are two libraries for programs. The one in `user/` is small and made for this OS. The other one is [musl](https://musl.libc.org) 1.2.6 (MIT license), a complete C library with everything that C programs for Unix expect: `stdio.h`, `math.h`, `time.h`, `regex.h`, `termios.h`, `dirent.h` and so on.
+
+musl is made for Linux. Every time it wants something from the kernel, it uses a Linux system call. Here that is a function, `__rpi4os_syscall()` in `libc/port/src/rpi4os/syscall.c`. It does the same thing with the system calls of this OS. So the kernel knows nothing about Linux.
+
+**Your own program** — put `NAME.c` in `programs/`, then `make run`, and type `NAME`.
+
+**An existing program** — build it with `tools/rpi4os-cc`, which takes the same options as GCC, and copy it to the SD card (see [SD Card](#sd-card)):
+
+```
+tools/rpi4os-cc hello.c -o hello
+CC=/path/to/tools/rpi4os-cc ./configure --host=aarch64-elf      # If it comes with a configure script
+```
+
+The stack is 1MB, and `-Wl,-z,stack-size=BYTES` changes that. `rpi4os.h` has the system calls that only this OS has, such as `SYS_DRAW`. In the code, `__rpi4os__` is defined.
+
+What is different from Linux:
+
+* **Starting programs** — `posix_spawn()`, `system()` and `popen()` work. `fork()` doesn't. `exec...()` starts the new program, waits for it and ends with the same exit code. `system()` uses the shell of this OS, which has no variables, `if` or loops
+* **Environment** — a program always starts with the same variables: `PATH`, `HOME`, `TERM` and `TMPDIR`
+* **Signals** — a program can send them to itself, and handle Ctrl+C as `SIGINT`. The handler only runs when the program reads, writes, sleeps or waits. Ctrl+\\ always stops it
+* **Terminal** — `tcsetattr()` works, also for single keys without echo. The size of the window is that of the screen on HDMI, 160 x 45, also on the serial port
+* **Not there** — threads, sockets, links, users, permissions and shared libraries. Functions for them return an error
+* **Random numbers** — `getrandom()` uses the clock. That is enough for games, but not for passwords
+
 ### Adding a Program
+
+With the C library, see above. With the small one:
 
 1. Write `user/NAME.c` with a `main()`, with or without `argc` and `argv`. It can use what is in `user/user.h`, including `malloc()`
 2. `make run`, then type `NAME` in the shell

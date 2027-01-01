@@ -5,5 +5,9 @@ build/
 *.img
 programs.tar
 
+# The C library (libc/libc.mk)
+libc/build/
+libc/musl-*.tar.gz*
+
 # macOS
 .DS_Store
