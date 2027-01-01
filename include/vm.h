@@ -18,10 +18,14 @@
 #define PROCESS_BASE    0x8000000000UL      // 512GB: entry 1 of the L0 table
 #define PROCESS_END     0x10000000000UL
 
-// A process's stack is at the very end. The addresses below it are unused, so
-// a stack that grows too big causes a fault.
-#define USER_STACK_PAGES 4
-#define USER_STACK_BASE (PROCESS_END - USER_STACK_PAGES * 4096UL)
+// A process's stack is at the very end. The address below it is unused, so a stack that
+// grows too big causes a fault. A program's file can ask for a size (see elf.c).
+#define USER_STACK_PAGES        16          // 64KB, if it doesn't
+#define USER_STACK_PAGES_MAX    16384       // 64MB
+
+// The program and its heap are below this address. Above it, up to the stack, is what
+// vm_map() gives out.
+#define MAPS_BASE       (PROCESS_BASE + 0x4000000000UL)
 
 typedef struct vm_space {
     unsigned long *l0;      // Top-level page table
@@ -29,6 +33,8 @@ typedef struct vm_space {
     unsigned int pages;     // Private pages, not counting page tables
     unsigned long heap;     // Where its heap starts, or 0 before elf_load()
     unsigned long heap_pages;
+    unsigned long stack;        // Where its stack starts (the lowest address)
+    unsigned long next_map;     // Where vm_map() looks first
     int in_use;
     struct vm_space *next;  // For task.c, when it waits to be freed
 } vm_space_t;
@@ -54,10 +60,18 @@ typedef enum {
 int vm_alloc(vm_space_t *space, unsigned long addr, unsigned int pages, vm_kind_t kind);
 
 // Make the current process's heap this many pages big. The heap starts just after the
-// program and can grow until the stack. New memory is zeroed, and what is cut off
+// program and can grow until MAPS_BASE. New memory is zeroed, and what is cut off
 // is free for others at once. Returns 0, or ERR_NO_MEMORY. Then
 // the heap has the size it had. The process can be killed while this is busy.
 int vm_resize_heap(vm_space_t *space, unsigned long pages);
+
+// Give the current process new zeroed memory, at an address that vm_map() chooses. Returns
+// that, or 0 if there is not enough memory. The process can be killed while this is busy.
+unsigned long vm_map(vm_space_t *space, unsigned long pages);
+
+// Give back pages from vm_map(), all or a part. Pages that aren't there are skipped. Returns
+// 0, or ERR_ADDRESS if these can't be from vm_map().
+int vm_unmap(vm_space_t *space, unsigned long addr, unsigned long pages);
 
 // Call after writing instructions to VM_CODE pages (with vm_copy), before the
 // process starts. Cores keep instructions in a cache of their own, which

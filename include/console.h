@@ -13,4 +13,8 @@
 // If the process catches Ctrl+C, that gives an empty line: only a '\n'.
 long console_read(unsigned long user_buf, unsigned long size);
 
+// Is there something typed that the current process hasn't read? It may be only a part of a
+// line, and then console_read() waits for the rest.
+int console_ready(void);
+
 #endif // CONSOLE_H

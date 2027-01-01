@@ -124,6 +124,9 @@ USE_KEYBOARD = -device usb-kbd
 
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
+# The Pi has no clock that knows the date, so tell the kernel (see include/tar.h)
+SET_DATE = -device loader,addr=0x08FFFFF8,data=0x54494D45$$(printf %08x $$(date +%s)),data-len=8
+
 # With "mon:", Ctrl+C goes to the OS. Without it, that would end QEMU, which now
 # takes Ctrl+A and then X.
 run: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
@@ -132,6 +135,7 @@ run: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
+		$(SET_DATE) \
 		$(USE_SDCARD) \
 		$(USE_KEYBOARD) \
 		-serial mon:stdio
@@ -142,6 +146,7 @@ debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		-smp 4 \
 		-kernel $(TARGET) \
 		$(LOAD_PROGRAMS) \
+		$(SET_DATE) \
 		$(USE_SDCARD) \
 		$(USE_KEYBOARD) \
 		-serial mon:stdio \

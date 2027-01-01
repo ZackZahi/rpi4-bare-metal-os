@@ -71,6 +71,9 @@ typedef struct task {
     unsigned int lender;        // Who gets the keyboard back from its job. 0 is the kernel.
     int survives_ctrl_c;        // While it has lent out the keyboard
     int catches_ctrl_c;         // While it has the keyboard itself
+    int raw_output;             // For the raw_output system call
+    unsigned long ran;          // How long it was on a core, in timer_get_ticks() units,
+    unsigned long started;      // without the time since it got the one that it is on now
     fp_state_t fp;              // While it isn't on a core
 } task_t;
 
@@ -125,6 +128,8 @@ int task_is_foreground(void);           // Does the current process have the key
 
 // For the catch_ctrl_c system call: does the current process get Ctrl+C as a key?
 void process_catch_ctrl_c(int on);
+
+unsigned long process_time_us(void);    // How long the current process has used a core
 
 // For the UART's interrupt handler, when Ctrl+C or Ctrl+\ arrives (key). Stops the
 // programs that have the keyboard and empties the queue of typed keys. But if the key is

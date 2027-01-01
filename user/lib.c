@@ -212,6 +212,8 @@ const char *error_text(long error) {
         [-ERR_NO_TASK]        = "there is no such task",
         [-ERR_NOT_ALLOWED]    = "that is not allowed",
         [-ERR_SCREEN]         = "there is no screen",
+        [-ERR_NO_POSITION]    = "only a file has a position",
+        [-ERR_OTHER_DISK]     = "one is on the SD card and the other isn't, so it has to be copied",
     };
     unsigned long i = -error;       // Huge if error isn't below 0
     return i > 0 && i < sizeof(texts) / sizeof(texts[0]) ? texts[i] : "unknown error";

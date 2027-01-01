@@ -22,7 +22,9 @@
 #define SYS_CLOSE   6   // close(fd): returns 0
 #define SYS_READ    7   // read(fd, buf, size): returns bytes read, or 0 at the end
 #define SYS_READKEY 8   // read_key(), try_key(): one key, without echo. Returns it.
-                        //   Waits for it, unless the argument is KEY_NOWAIT.
+                        //   Waits for it, unless the argument is KEY_NOWAIT. With
+                        //   KEY_ONLY_CTRL_C it only takes a Ctrl+C, and what was typed before
+                        //   it. Other keys stay for whoever reads next.
 #define SYS_SPAWN   9   // spawn(path, argv, flags): starts a program. Returns its task ID.
                         //   spawn_with(path, argv, flags, fds): the same, with SPAWN_FILES.
 #define SYS_WAIT    10  // wait(id, end, flags): waits until a program we started has ended.
@@ -35,7 +37,8 @@
 #define SYS_CHDIR   14  // change_dir(path): changes this process's current folder, where
                         //   relative paths start. Returns 0.
 #define SYS_GETDIR  15  // get_dir(buf, size): the path of the current folder. Returns its
-                        //   length. ERR_NOT_FOUND if the folder was deleted.
+                        //   length. ERR_NOT_FOUND if the folder was deleted. With a third
+                        //   argument above 0, it is the folder that is open with that number.
 #define SYS_TASKS   16  // list_tasks(tasks, max): fills in up to max entries. Returns how
                         //   many tasks there are.
 #define SYS_KILL    17  // kill(id): ends a task. Returns 0, 1 if it is busy in the kernel
@@ -60,6 +63,30 @@
 #define SYS_DRAW    25  // draw(area): copies pixels to a part of the screen, and returns 0. Only in
                         //   the foreground. From then on the screen shows what the process
                         //   draws instead of text, until it ends or calls draw(0).
+#define SYS_SEEK    26  // seek(fd, offset, from): where the next read or write in a file starts.
+                        //   from is SEEK_FROM_... Returns the new position. It can be after the
+                        //   end: writing there fills the gap with zeroes.
+#define SYS_PATHINFO 27 // path_info(path, info): fills in a file_info_t. Returns 0.
+#define SYS_FDINFO  28  // fd_info(fd, info): the same for an open file
+#define SYS_RENAME  29  // rename(old, new): changes the path of a file or folder. If there is a
+                        //   file at new, this replaces it. Returns 0. ERR_OTHER_DISK if
+                        //   one is on the SD card and the other isn't.
+#define SYS_RESIZE  30  // resize_file(fd, size): cuts off the end, or adds zeroes. Returns 0.
+#define SYS_SETTIME 31  // set_file_time(path, us): when it was last changed. Returns 0.
+#define SYS_COPYFD  32  // copy_fd(fd, to, exact): a second number for the same open file, which
+                        //   shares its position. exact = 1: that number is to, and what was
+                        //   open there is closed. 0: the first free one from to up. Returns it.
+#define SYS_READDIR 33  // read_folder(fd, entries, max): the next entries of an open folder.
+                        //   Returns how many it filled in, or 0 at the end.
+#define SYS_CLOCK   34  // get_clock(which): CLOCK_..., in microseconds
+#define SYS_SETCLOCK 35 // set_clock(us): what CLOCK_DATE returns now. Returns 0.
+#define SYS_MAP     36  // map_memory(size): new zeroed memory, rounded up to whole pages. Returns
+                        //   its address. It isn't part of the heap.
+#define SYS_UNMAP   37  // unmap_memory(address, size): gives whole pages of that back. Returns 0.
+#define SYS_READY   38  // fd_ready(fd): would reading or writing have to wait? Returns READY_...
+#define SYS_RAWOUT  39  // raw_output(on): normally, '\n' also goes back to the start of the line
+                        //   on the serial port and the screen. on = 1 turns that off for this
+                        //   process. Returns 0.
 
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
@@ -85,6 +112,8 @@
 #define ERR_NO_TASK         (-21)   // No such task, or for wait(): not one that we started
 #define ERR_NOT_ALLOWED     (-22)   // Such as ending the kernel's own task
 #define ERR_SCREEN          (-23)   // There is no screen
+#define ERR_NO_POSITION     (-24)   // A pipe or the serial port has no position
+#define ERR_OTHER_DISK      (-25)   // Only a copy can go from the SD card to RAM or back
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
@@ -92,6 +121,7 @@
 #define KEY_CTRL_C  3
 
 #define KEY_NOWAIT  1   // Argument of SYS_READKEY
+#define KEY_ONLY_CTRL_C 2
 #define KEY_NONE    256 // What it returns then, if no key was pressed
 
 // The numbers (fd) that are open from the start. They are the serial port, unless
@@ -106,14 +136,37 @@
 #define KIND_SERIAL 0   // The keyboard or the screen
 #define KIND_FILE   1
 #define KIND_PIPE   2
+#define KIND_FOLDER 3
+#define KIND_NULL   4   // /dev/null: reading gives nothing, and what is written is gone
 
-// Flags for open(). It needs at least one of the first two, and the last three
-// only work together with OPEN_WRITE.
+// These paths aren't in any folder, but open() and path_info() know them
+#define PATH_NULL   "/dev/null"
+#define PATH_SERIAL "/dev/tty"  // The keyboard and the screen, even if 0 or 1 are files
+
+// Flags for open(). It needs at least one of the first two. OPEN_CREATE, OPEN_TRUNCATE,
+// OPEN_APPEND and OPEN_NEW only work together with OPEN_WRITE.
 #define OPEN_READ       1
 #define OPEN_WRITE      2
 #define OPEN_CREATE     4   // Create the file if it doesn't exist
 #define OPEN_TRUNCATE   8   // Make it empty
 #define OPEN_APPEND     16  // Always write at the end
+#define OPEN_NEW        32  // With OPEN_CREATE: give ERR_EXISTS if it does exist
+#define OPEN_FOLDER     64  // Only with OPEN_READ: a folder, for read_folder()
+
+// For seek()
+#define SEEK_FROM_START 0
+#define SEEK_FROM_HERE  1
+#define SEEK_FROM_END   2
+
+// For get_clock()
+#define CLOCK_DATE      0   // Since 1 January 1970 in UTC. The Pi has no clock that runs while it
+                            // is off, so this can be wrong until someone sets it.
+#define CLOCK_UPTIME    1   // Since power-on
+#define CLOCK_PROGRAM   2   // How long this process has used a core
+
+// From fd_ready()
+#define READY_READ      1   // There is something, or the end
+#define READY_WRITE     2
 
 // Flags for spawn()
 #define SPAWN_KEYBOARD  1   // If we have the keyboard, the program gets it until it ends
@@ -143,15 +196,29 @@ typedef struct {
 #define END_KILLED  2       // With kill()
 #define END_CTRL_C  3       // Or Ctrl+\ (see KEY_CTRL_C)
 
-#define DIR_NAME_MAX 32
-#define DIR_PATH_MAX 128    // Room for the longest path that a call takes or returns
+#define DIR_NAME_MAX 256    // With the 0 at the end. FAT32 doesn't allow longer ones either.
+#define DIR_PATH_MAX 512    // Room for the longest path that a call takes or returns
 
-// What is in a folder, from list_dir()
+// What is in a folder, from list_dir() and read_folder()
 typedef struct {
     char name[DIR_NAME_MAX];
     unsigned long size;     // Bytes in the file
     unsigned long is_dir;   // 1 for a folder, 0 for a file
+    unsigned long changed;  // As in file_info_t
+    unsigned long id;
 } dir_entry_t;
+
+// A file or folder, from path_info() and fd_info()
+typedef struct {
+    unsigned long kind;     // KIND_...
+    unsigned long size;     // Bytes in a file
+    unsigned long changed;  // When, in microseconds since 1970. For the SD card, that is
+                            // rounded to 2 seconds, and never before 1980.
+    unsigned long id;       // Another file on the same disk has another number
+    unsigned long disk;     // 0 = RAM, 1 = the SD card
+    unsigned long read_only;
+    unsigned long flags;    // Only from fd_info(): OPEN_..., how it was opened
+} file_info_t;
 
 // A task, from list_tasks()
 typedef struct {

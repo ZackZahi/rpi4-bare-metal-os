@@ -46,12 +46,13 @@ typedef struct {
 #define EM_AARCH64      183
 #define PT_LOAD         1       // Goes in memory
 #define PT_INTERP       3       // Names the loader of shared libraries it needs
+#define PT_GNU_STACK    0x6474E551  // Its size in memory is how big the stack should be, or 0.
+                                    // `ld -z stack-size=` sets that.
 #define PF_X            1
 #define PF_W            2
 
-// Segments must end before this. The page between them and the stack stays
-// empty, so a stack that grows too big causes a fault.
-#define SEGMENTS_END    (USER_STACK_BASE - PAGE_SIZE)
+// Segments must end before this
+#define SEGMENTS_END    (MAPS_BASE - PAGE_SIZE)
 
 static const char no_memory[] = "not enough memory";
 
@@ -121,6 +122,7 @@ static const char *load(vm_space_t *space, const void *file, unsigned long size,
     if (error) return error;
 
     unsigned long next_free = PROCESS_BASE;
+    unsigned long stack_pages = USER_STACK_PAGES;
     int entry_ok = 0;
     for (unsigned int i = 0; i < header.e_phnum; i++) {
         // Copied, because the list doesn't have to be aligned in the file
@@ -129,6 +131,12 @@ static const char *load(vm_space_t *space, const void *file, unsigned long size,
 
         if (s.p_type == PT_INTERP)
             return "needs shared libraries";
+        if (s.p_type == PT_GNU_STACK && s.p_memsz != 0) {
+            if (s.p_memsz > USER_STACK_PAGES_MAX * (unsigned long)PAGE_SIZE)
+                return "wants a stack that is too big";
+            stack_pages = (s.p_memsz + PAGE_SIZE - 1) / PAGE_SIZE;
+            if (stack_pages < USER_STACK_PAGES) stack_pages = USER_STACK_PAGES;
+        }
         if (s.p_type != PT_LOAD || s.p_memsz == 0)
             continue;               // Notes for debuggers and such
         error = load_segment(space, bytes, size, &s, &next_free);
@@ -144,6 +152,11 @@ static const char *load(vm_space_t *space, const void *file, unsigned long size,
     // The page between them stays empty, so a loop that runs past the end of an array
     // is noticed there, and doesn't change the heap
     space->heap = next_free + PAGE_SIZE;
+
+    space->stack = PROCESS_END - stack_pages * PAGE_SIZE;
+    if (stack_pages > memory_get_free_pages() ||
+        vm_alloc(space, space->stack, stack_pages, VM_DATA) != 0)
+        return no_memory;
     *entry = header.e_entry;
     return 0;
 }

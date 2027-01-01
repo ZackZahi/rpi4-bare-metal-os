@@ -32,4 +32,12 @@ unsigned long timer_get_us(void);
 // Delay for specified milliseconds (polling-based)
 void timer_delay_ms(unsigned int ms);
 
+// ticks (of timer_get_ticks()) in microseconds
+unsigned long timer_ticks_to_us(unsigned long ticks);
+
+// The date and time, in microseconds since 1 January 1970 (UTC). The Pi has no clock for that,
+// so until something sets it, this starts in 1970 at power-on.
+unsigned long clock_get(void);
+void clock_set(unsigned long us);
+
 #endif // TIMER_H

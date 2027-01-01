@@ -26,6 +26,7 @@
 #include "memory.h"
 #include "uart.h"
 #include "syscall.h"
+#include "timer.h"
 
 #define SLOT_SIZE       32
 #define SLOTS_PER_SECTOR (SD_SECTOR / SLOT_SIZE)
@@ -35,9 +36,11 @@
 #define SLOT_ATTRIBUTES 11
 #define SLOT_CASE       12
 #define SLOT_CHECKSUM   13          // Only in a part of a long name
+#define SLOT_CREATED_TIME 14
 #define SLOT_CREATED    16
 #define SLOT_USED       18
 #define SLOT_CLUSTER_HIGH 20
+#define SLOT_CHANGED_TIME 22
 #define SLOT_CHANGED    24
 #define SLOT_CLUSTER_LOW 26
 #define SLOT_FILE_SIZE  28
@@ -59,7 +62,9 @@
 
 #define CLUSTER_MASK    0x0FFFFFFFu // The other 4 bits aren't ours
 #define LAST_CLUSTER    0x0FFFFFF8u // This or higher: the file ends here
-#define NO_DATE         0x0021      // 1 January 1980. We don't know what day it is.
+#define FIRST_TIME      315532800UL // 1 January 1980, in seconds since 1970. FAT32 can't
+                                    // have anything before that,
+#define LAST_TIME       4354819198UL    // or after 2107.
 
 static struct {
     int mounted;
@@ -90,6 +95,42 @@ static void put32(unsigned char *p, unsigned int value) {
     put16(p, value);
     put16(p + 2, value >> 16);
 }
+
+// ---- Dates ----
+
+// Days since 1 January 1970. Counting years from March puts the leap day at the end.
+static unsigned long days_to(unsigned int year, unsigned int month, unsigned int day) {
+    if (month <= 2) {
+        year--;
+        month += 12;
+    }
+    return 365UL * year + year / 4 - year / 100 + year / 400 + (153 * (month - 3) + 2) / 5 +
+           day - 1 - 719468;
+}
+
+// Seconds since 1970 to the two numbers in a slot: time is 5 bits for the hour, 6 for the
+// minute and 5 for the second / 2. date is 7 bits for the year - 1980, 4 and 5.
+static void put_time(unsigned char *time, unsigned char *date, unsigned long seconds) {
+    if (seconds < FIRST_TIME) seconds = FIRST_TIME;
+    if (seconds > LAST_TIME) seconds = LAST_TIME;
+    unsigned long days = seconds / 86400, left = seconds % 86400;
+    unsigned int year = 1980, month = 1;
+    while (days_to(year + 1, 1, 1) <= days) year++;
+    while (month < 12 && days_to(year, month + 1, 1) <= days) month++;
+    unsigned int day = days - days_to(year, month, 1) + 1;
+    put16(date, (year - 1980) << 9 | month << 5 | day);
+    if (time) put16(time, left / 3600 << 11 | left / 60 % 60 << 5 | left % 60 / 2);
+}
+
+static unsigned long get_time(const unsigned char *time, const unsigned char *date) {
+    unsigned int t = get16(time), d = get16(date);
+    unsigned int month = d >> 5 & 15, day = d & 31;
+    if (month < 1 || month > 12 || day < 1) return FIRST_TIME;      // Damaged, or never set
+    return days_to((d >> 9) + 1980, month, day) * 86400 +
+           (t >> 11) * 3600UL + (t >> 5 & 63) * 60 + (t & 31) * 2;
+}
+
+static unsigned long now(void) { return clock_get() / 1000000; }
 
 // ---- Cache ----
 
@@ -373,9 +414,18 @@ static int update_entry(fat_file_t *file) {
     put16(slot + SLOT_CLUSTER_HIGH, file->first >> 16);
     put16(slot + SLOT_CLUSTER_LOW, file->first);
     put32(slot + SLOT_FILE_SIZE, file->size);
-    slot[SLOT_ATTRIBUTES] |= ATTR_CHANGED;
+    put_time(slot + SLOT_CHANGED_TIME, slot + SLOT_CHANGED, file->changed);
+    put_time(0, slot + SLOT_USED, file->changed);
+    if (!(slot[SLOT_ATTRIBUTES] & ATTR_FOLDER)) slot[SLOT_ATTRIBUTES] |= ATTR_CHANGED;
     set_changed(buffer, ENTRIES);
     return 0;
+}
+
+int fat_set_time(fat_file_t *file, unsigned long seconds) {
+    if (seconds < FIRST_TIME) seconds = FIRST_TIME;
+    if (seconds > 0xFFFFFFFF) seconds = 0xFFFFFFFF;
+    file->changed = seconds;
+    return update_entry(file);
 }
 
 long fat_read(fat_file_t *file, unsigned int offset, unsigned long wanted,
@@ -442,13 +492,15 @@ long fat_write(fat_file_t *file, unsigned int offset, const void *data, unsigned
         offset += n;
         if (offset > file->size) file->size = offset;
     }
+    file->changed = now();
     // Also if it failed: it can have a new cluster
     if (update_entry(file) != 0) return ERR_CARD;
     return done ? (long)done : error;
 }
 
 int fat_truncate(fat_file_t *file) {
-    if (file->size == 0 && file->first == 0) return 0;
+    file->changed = now();
+    if (file->size == 0 && file->first == 0) return update_entry(file);
     unsigned int first = file->first, size = file->size;
     file->first = 0;
     file->size = 0;
@@ -456,6 +508,28 @@ int fat_truncate(fat_file_t *file) {
     // First the card has to forget that these clusters are in the file
     if (update_entry(file) != 0 || fat_sync() != 0) return ERR_CARD;
     fat_free(first, size);
+    return 0;
+}
+
+int fat_shrink(fat_file_t *file, unsigned int size) {
+    if (size == 0) return fat_truncate(file);
+    unsigned int cluster_bytes = card.cluster_sectors * SD_SECTOR;
+    unsigned int old_size = file->size;
+    unsigned int last_index = (size - 1) / cluster_bytes;
+    unsigned int last, next;
+    // First, because nothing has changed yet if this fails
+    if (find_cluster(file, last_index, &last) != 0 || !last) return ERR_CARD;
+    file->size = size;
+    file->changed = now();
+    // As in fat_truncate(). What is in the chain after the size doesn't count.
+    if (update_entry(file) != 0 || fat_sync() != 0) return ERR_CARD;
+    if ((old_size - 1) / cluster_bytes == last_index) return 0;
+    if (next_cluster(last, &next) != 0) return ERR_CARD;
+    if (!next) return 0;
+    // And then the chain has to end there, before another file can get the rest. They can be
+    // in two sectors of the table.
+    if (set_table(last, CLUSTER_MASK) != 0 || fat_sync() != 0) return ERR_CARD;
+    fat_free(next, old_size - (last_index + 1) * cluster_bytes);
     return 0;
 }
 
@@ -532,7 +606,8 @@ typedef struct {
 static void add_part(long_name_t *name, const unsigned char *slot) {
     int number = slot[0] & ~LONG_NAME_LAST;
     if (slot[0] & LONG_NAME_LAST) {
-        for (int i = 0; i < FAT_NAME_MAX; i++) name->text[i] = '\0';
+        int end = number * LONG_NAME_PART;
+        name->text[end < FAT_NAME_MAX ? end : FAT_NAME_MAX - 1] = '\0';
         name->next = number;
         name->good = 1;
         name->checksum = slot[SLOT_CHECKSUM];
@@ -549,7 +624,10 @@ static void add_part(long_name_t *name, const unsigned char *slot) {
     for (int i = 0; i < LONG_NAME_PART; i++) {
         unsigned int c = get16(slot + long_offsets[i]);
         int at = (number - 1) * LONG_NAME_PART + i;
-        if (c == 0) break;
+        if (c == 0) {
+            if (at < FAT_NAME_MAX) name->text[at] = '\0';
+            break;
+        }
         // If it is too long or has other letters than ours, we use the short name
         if (at >= FAT_NAME_MAX - 1 || c < ' ' || c > '~' || c == '/') name->good = 0;
         else name->text[at] = c;
@@ -593,7 +671,7 @@ static int next_entry(fat_file_t *dir, unsigned int *position, fat_entry_t *entr
         const char *text = has_long && name.good && name.text[0] ? name.text : short_name;
         int n = 0;
         for (; text[n]; n++) entry->name[n] = text[n];
-        for (; n < FAT_NAME_MAX; n++) entry->name[n] = '\0';
+        entry->name[n] = '\0';
 
         fat_file_t *file = &entry->file;
         entry->is_dir = (attributes & ATTR_FOLDER) != 0;
@@ -601,6 +679,7 @@ static int next_entry(fat_file_t *dir, unsigned int *position, fat_entry_t *entr
                       CLUSTER_MASK;
         file->size = entry->is_dir ? 0 : get32(slot + SLOT_FILE_SIZE);
         file->read_only = (attributes & ATTR_READ_ONLY) != 0;
+        file->changed = get_time(slot + SLOT_CHANGED_TIME, slot + SLOT_CHANGED);
         file->sector = buffer->sector;
         file->offset = slot - buffer->bytes;
         file->slots = 1 + (has_long ? name.slots : 0);
@@ -771,9 +850,9 @@ static void fill_slot(unsigned char *slot, const unsigned char *short_name, int 
                       unsigned int cluster) {
     for (int i = 0; i < SLOT_SIZE; i++) slot[i] = i < 11 ? short_name[i] : 0;
     slot[SLOT_ATTRIBUTES] = attributes;
-    put16(slot + SLOT_CREATED, NO_DATE);
-    put16(slot + SLOT_USED, NO_DATE);
-    put16(slot + SLOT_CHANGED, NO_DATE);
+    put_time(slot + SLOT_CREATED_TIME, slot + SLOT_CREATED, now());
+    put_time(slot + SLOT_CHANGED_TIME, slot + SLOT_CHANGED, now());
+    put_time(0, slot + SLOT_USED, now());
     put16(slot + SLOT_CLUSTER_HIGH, cluster >> 16);
     put16(slot + SLOT_CLUSTER_LOW, cluster);
 }
@@ -795,11 +874,9 @@ static unsigned int make_folder(unsigned int parent) {
     return cluster;
 }
 
-int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry) {
-    if (!name_allowed(name)) return ERR_NAME;
-    int found = fat_find(dir, name, entry);
-    if (found != 0) return found < 0 ? found : ERR_EXISTS;
-
+// Write a new entry, with a name that isn't there yet. *slot, *slots: where it is.
+static int add_entry(fat_file_t *dir, const char *name, int attributes, unsigned int cluster,
+                     unsigned int *first_slot, unsigned int *slots) {
     unsigned char short_name[SLOT_CASE + 1];
     char text[13];
     int exact = make_short(name, short_name);
@@ -813,12 +890,8 @@ int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry
 
     long first = find_slots(dir, parts + 1);
     if (first < 0) return first;
-    unsigned int cluster = 0;
-    if (is_dir) {
-        // A folder in the root says 0 instead of the root's cluster
-        cluster = make_folder(dir->sector ? dir->first : 0);
-        if (!cluster) return no_cluster();
-    }
+    *first_slot = first;
+    *slots = parts + 1;
 
     int checksum = short_checksum(short_name);
     for (unsigned int i = 0; i <= parts; i++) {
@@ -826,7 +899,7 @@ int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry
         unsigned char *slot;
         if (get_slot(dir, first + i, &buffer, &slot) != 1) return ERR_CARD;
         if (i == parts) {
-            fill_slot(slot, short_name, is_dir ? ATTR_FOLDER : ATTR_CHANGED, cluster);
+            fill_slot(slot, short_name, attributes, cluster);
         } else {
             unsigned int number = parts - i;
             for (int b = 0; b < SLOT_SIZE; b++) slot[b] = 0;
@@ -841,6 +914,25 @@ int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry
             }
         }
         set_changed(buffer, ENTRIES);
+    }
+    return 0;
+}
+
+int fat_create(fat_file_t *dir, const char *name, int is_dir, fat_entry_t *entry) {
+    if (!name_allowed(name)) return ERR_NAME;
+    int found = fat_find(dir, name, entry);
+    if (found != 0) return found < 0 ? found : ERR_EXISTS;
+
+    unsigned int cluster = 0, first, slots;
+    if (is_dir) {
+        // A folder in the root says 0 instead of the root's cluster
+        cluster = make_folder(dir->sector ? dir->first : 0);
+        if (!cluster) return no_cluster();
+    }
+    int error = add_entry(dir, name, is_dir ? ATTR_FOLDER : ATTR_CHANGED, cluster, &first, &slots);
+    if (error) {
+        if (cluster) fat_free(cluster, 1);
+        return error;
     }
     // The empty slots of a new folder must be on the card before one of them is used
     if (is_dir && fat_sync() != 0) return ERR_CARD;
@@ -857,6 +949,57 @@ int fat_remove(fat_file_t *dir, fat_file_t *file) {
     }
     file->sector = 0;
     // The card must have forgotten the file before others can get its clusters
+    return fat_sync();
+}
+
+// Move what we know about a file to another entry, and delete the one that it has. Until the
+// second one is done, both lead to the same content. If the power goes off in between, the
+// file has two names, which is better than none.
+static int move_entry(fat_file_t *from, fat_file_t *file, buffer_t *buffer, unsigned int offset,
+                      unsigned int slot, unsigned int slots) {
+    fat_file_t old;
+    old.slot = file->slot;
+    old.slots = file->slots;
+    unsigned int old_sector = file->sector;
+    file->sector = buffer->sector;
+    file->offset = offset;
+    file->slot = slot;
+    file->slots = slots;
+    int same = file->sector == old_sector;      // Then one write does both
+    if (update_entry(file) != 0 || (!same && fat_sync() != 0)) return ERR_CARD;
+    return fat_remove(from, &old);
+}
+
+int fat_rename(fat_file_t *from, fat_file_t *file, int is_dir, fat_file_t *to, const char *name,
+               fat_file_t *target) {
+    if (!name_allowed(name)) return ERR_NAME;
+    buffer_t *buffer;
+    unsigned char *slot;
+    unsigned int index, slots;
+    unsigned int old_first = file->first;
+    if (target) {
+        // Its entry gets our content. That is one write, so the name always leads to either
+        // the old file or the new one.
+        index = target->slot;
+        slots = target->slots;
+        target->sector = 0;
+    } else {
+        int error = add_entry(to, name, 0, file->first, &index, &slots);
+        if (error) return error;
+    }
+    if (get_slot(to, index + slots - 1, &buffer, &slot) != 1) return ERR_CARD;
+    slot[SLOT_ATTRIBUTES] = is_dir ? ATTR_FOLDER : file->read_only ? ATTR_READ_ONLY : 0;
+    int error = move_entry(from, file, buffer, slot - buffer->bytes, index, slots);
+    if (error || !is_dir || from->first == to->first) return error;
+
+    // A folder knows which one it is in
+    buffer = get_sector(cluster_sector(old_first), 1);
+    if (!is_cluster(old_first) || !buffer) return ERR_CARD;
+    slot = buffer->bytes + SLOT_SIZE;
+    unsigned int parent = to->sector ? to->first : 0;
+    put16(slot + SLOT_CLUSTER_HIGH, parent >> 16);
+    put16(slot + SLOT_CLUSTER_LOW, parent);
+    set_changed(buffer, ENTRIES);
     return fat_sync();
 }
 

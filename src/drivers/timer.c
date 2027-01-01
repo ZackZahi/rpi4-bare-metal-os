@@ -78,11 +78,24 @@ unsigned long timer_get_tick_count(void) {
     return tick_count;
 }
 
-unsigned long timer_get_us(void) {
+unsigned long timer_ticks_to_us(unsigned long ticks) {
     // In two parts, because ticks * 1000000 would be too big after a few days
     unsigned long freq = timer_get_frequency();
-    unsigned long ticks = timer_get_ticks();
     return ticks / freq * 1000000 + ticks % freq * 1000000 / freq;
+}
+
+unsigned long timer_get_us(void) {
+    return timer_ticks_to_us(timer_get_ticks());
+}
+
+static volatile unsigned long date_at_power_on;     // In microseconds since 1970
+
+unsigned long clock_get(void) {
+    return date_at_power_on + timer_get_us();
+}
+
+void clock_set(unsigned long us) {
+    date_at_power_on = us - timer_get_us();
 }
 
 void timer_delay_ms(unsigned int ms) {

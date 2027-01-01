@@ -21,6 +21,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
 * ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
 * ✅ **USB keyboard** — types in the shell and in programs, next to the serial port. It can be plugged in at any time, also into a hub
+* ✅ **Clock** — files have dates. QEMU gets the time from your computer
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
 * ✅ **ARM Generic Timer** — 100ms tick, SMP-safe
@@ -86,6 +87,7 @@ rpi4-bare-metal-os/
 │   ├── mandel.c, bounce.c  - Draw on the screen
 │   ├── calc.c              - A calculator
 │   ├── repeat.c, together.c, burn.c - Start other programs
+│   ├── mv.c, date.c        - Rename files, and show or set the clock
 │   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c, heaptest.c, floattest.c
 ├── include/
 │   ├── uart.h
@@ -208,9 +210,9 @@ hdiutil detach "/Volumes/RPI4 SD"                # Before the next make run
 
 Now `/sd/hello` runs that program.
 
-* **Names** can have 31 characters. A longer one, or one with letters like é, appears as its short name, such as `LETTER~1.TXT`. Capitals make no difference, and `" * : < > ? \ |` aren't allowed
+* **Names** can have 255 characters. One with letters like é appears as its short name, such as `LETTER~1.TXT`. Capitals make no difference, and `" * : < > ? \ |` aren't allowed
 * **Sudden power loss** — what a program wrote is on the card when it has ended or closed the file, or else after about a second. Files from before that are safe. What was being written can be cut off, and then some space can stay in use until a computer repairs the card
-* **Format** — FAT32 in a normal (MBR) partition. New files get the date 1 January 1980, because the OS has no clock
+* **Format** — FAT32 in a normal (MBR) partition. Dates are in UTC (see [The Clock](#the-clock))
 
 ## Shell Commands
 
@@ -278,6 +280,7 @@ There are no variables, `if` or loops yet.
 | `write FILE` | Replace a file with what you type (Ctrl+D ends it), or with its input |
 | `note FILE` | Add lines that you type, or its input, to the end of a file |
 | `copy FROM TO` | Copy a file |
+| `mv FROM TO` | Rename a file or folder, or move it into the folder TO |
 | `touch FILES` | Create empty files |
 | `rm PATHS` | Delete files and empty folders |
 | `mkdir FOLDERS`, `rmdir FOLDERS` | Create folders, or delete empty ones |
@@ -288,6 +291,7 @@ There are no variables, `if` or loops yet.
 |---------|-------------|
 | `info` | CPU, cores, memory |
 | `time` | How long the system has been on |
+| `date [YEAR-MONTH-DAY HOUR:MINUTE]` | Show the date and time, or set them, in UTC |
 | `mem` | Memory statistics |
 | `disk` | How much room there is on the SD card |
 | `cpus` | What each core is doing |
@@ -417,9 +421,9 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 ### Processes and User Mode
 
-A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a 16KB stack at the very end.
+A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a stack at the very end. That is 64KB, or what the program asks for when it is linked (`-z stack-size=`), up to 64MB.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info` and `draw`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info`, `draw`, `seek`, `path_info`, `fd_info`, `rename`, `resize_file`, `set_file_time`, `copy_fd`, `read_folder`, `get_clock`, `set_clock`, `map_memory`, `unmap_memory`, `fd_ready` and `raw_output`
 * **Errors** — a call that fails returns a number below 0 that says why, such as `ERR_NOT_FOUND` (`include/syscall.h` has the list). `error_text()` turns it into text, so programs can say `can't open x: there is no such file or folder`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
@@ -435,11 +439,12 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Tasks** — `list_tasks()` fills an array with all tasks, and `kill()` ends one. There are no users or permissions: a program can end any task except the kernel's own
 * **Folders** — `list_dir()` fills an array with what is in a folder, `make_dir()` creates one, and `remove()` deletes a file or an empty folder
 * **Current folder** — each process has its own, where relative paths start. It gets that of whoever started it, and `change_dir()` changes it for that process only. A folder can be deleted while a process is in it. Then nothing can be created there, and `get_dir()` returns `ERR_NOT_FOUND`
-* **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 16 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open.
+* **Files** — `open()` returns a number, from 3 up, that `read()`, `write()` and `close()` take. A process can have 61 open. The kernel closes them when it ends, for whatever reason. A removed file keeps its content until nobody has it open. `seek()` goes to another position, and `/dev/null` and `/dev/tty` work as on Unix
 * **Faults** — a process that uses memory it doesn't have, or an instruction reserved for the kernel, is stopped. Everything else keeps running. A fault in the kernel itself still halts that core with a report
 * **Two stacks** — the program uses the one in its private memory, the kernel uses `task->stack` while it handles a system call or interrupt
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
 * **Heap** — `resize_heap()` makes it bigger or smaller at its end, in pages of 4KB. A process can't take the last 4MB of RAM, so there is always enough left to run a command
+* **More memory** — `map_memory()` gives pages anywhere between the heap and the stack, and `unmap_memory()` gives back any of them. There is an empty page around each piece, so a program that writes past the end is stopped
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults. If that is more than 1MB, a kernel task, the cleaner, does it, so that no core is kept from other work. Whoever needs that memory waits for it
 * **Floating point** — programs can use the 32 registers for that, which SIMD uses too. Each core has only one set, so when it goes from one program to another, the scheduler saves the 528 bytes of the first and loads those of the next (`fp.S`). A new program starts with zeroes. The kernel is compiled with `-mgeneral-regs-only`, so it never touches them, and system calls and interrupts don't have to save them
 
@@ -485,6 +490,15 @@ Three parts work on top of each other:
 
 The kernel's task `card` writes changes to the card every second, for programs that run long or were killed. If the card can't be written any more, `/sd` stops working until the next boot, so that it can't get worse.
 
+### The Clock
+
+The Pi has no clock that runs while it is off. So the OS has to get the time from somewhere at boot:
+
+* **QEMU** — `make run` puts your computer's time in memory, and the kernel finds it there
+* **A real Pi** — the clock starts at the time when the newest program in `programs.tar` was built. `date 2027-01-31 18:30` sets it
+
+Times are in UTC, also on the SD card, where other computers expect local time.
+
 ### malloc
 
 `malloc()` is part of each program that uses it (`user/malloc.c`), not of the kernel. It gets memory from the kernel in pieces of 64KB or more, and divides that into blocks:
@@ -516,10 +530,10 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 | Address Range | Size | Description |
 |---------------|------|-------------|
 | `0x00000000 - 0x0007FFFF` | 512KB | Firmware / spin table |
-| `0x00080000+` | ~450KB | Kernel code + data + BSS + stack |
+| `0x00080000+` | ~600KB | Kernel code + data + BSS + stack |
 | after the kernel | 32KB per GB of RAM | Bitmap of the page allocator |
 | up to `~0x3B400000` | ~930MB | Page allocator + heap. The firmware says where it ends |
-| `0x08000000` | up to 16MB | `programs.tar`, read once at boot. Not handed out |
+| `0x08000000` | up to 16MB | `programs.tar`, read once at boot, and the time from QEMU at the end. Not handed out |
 | `~0x3B400000 - 0x3FFFFFFF` | ~76MB | The graphics processor's, with the screen in it |
 | `0x40000000 - 0xFBFFFFFF` | up to 3GB | Page allocator, on boards with 2GB or more |
 | `0x100000000 - 0x1FFFFFFFF` | 4GB | Page allocator, on boards with 8GB |
@@ -548,7 +562,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 * **Timer**: ARM Generic Timer (CNTP), 62.5 MHz
 * **Scheduler**: Preemptive round-robin, 100ms quantum, max 16 tasks
 * **Memory**: all RAM of the board (QEMU has 2GB), 4KB pages, 256KB kmalloc heap
-* **Filesystem**: In-memory ramfs, 128 nodes, 1MB max file size
+* **Filesystem**: In-memory ramfs, 256 files and folders, up to 64MB per file. That is also the limit for a program, wherever it is
 * **SD card**: FAT32, up to 4GB per file, 25 MHz with 4 data lines, no DMA
 
 ## Debugging

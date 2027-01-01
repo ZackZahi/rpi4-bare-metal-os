@@ -413,6 +413,8 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->lender = 0;
     task->survives_ctrl_c = 0;
     task->catches_ctrl_c = 0;
+    task->raw_output = 0;
+    task->ran = 0;
     fp_clear(&task->fp);        // It shouldn't see what the last program in this slot left
     if (child) {
         child->id = id;
@@ -531,8 +533,6 @@ static int load_program(vm_space_t *space, const char *path, int argc,
     int result = elf_load(space, file, size, &start->entry, error);
     kfree(file);
     if (result != 0) return result;
-    if (vm_alloc(space, USER_STACK_BASE, USER_STACK_PAGES, VM_DATA) != 0)
-        return fail(ERR_NO_MEMORY, "not enough memory", error);
     return push_args(space, argc, argv, start, error);
 }
 
@@ -661,6 +661,10 @@ static unsigned long switch_from(task_t *prev, unsigned long sp, int interrupted
     task_t *next = sched_dequeue(&ready_queue);
     if (!next)
         next = idle;
+
+    unsigned long now = timer_get_ticks();
+    prev->ran += now - prev->started;
+    next->started = now;
 
     next->state = TASK_RUNNING;
     next->cpu = core;
@@ -1011,6 +1015,15 @@ process_end_t process_wait_foreground(void) {
         irq_restore(flags);
         uart_drop_stuck_input();
     }
+}
+
+unsigned long process_time_us(void) {
+    // With interrupts off, so that it isn't moved to another core in between
+    unsigned long flags = irq_save();
+    task_t *self = get_current_task();
+    unsigned long ticks = self->ran + (timer_get_ticks() - self->started);
+    irq_restore(flags);
+    return timer_ticks_to_us(ticks);
 }
 
 void process_catch_ctrl_c(int on) {

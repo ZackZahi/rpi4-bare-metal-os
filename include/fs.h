@@ -17,11 +17,11 @@
 #include "syscall.h"
 #include "fat.h"
 
-#define FS_NAME_MAX     32      // Max filename length
-#define FS_PATH_MAX     128     // Max path length
-#define FS_MAX_NODES    128     // Max total files + directories in RAM. Those on the
+#define FS_NAME_MAX     256     // Max filename length, with the 0 at the end
+#define FS_PATH_MAX     512     // Max path length
+#define FS_MAX_NODES    256     // Max total files + directories in RAM. Those on the
                                 // card only count while they are in use.
-#define FS_MAX_FILE     (1024 * 1024)   // Max file size in RAM, and for fs_load()
+#define FS_MAX_FILE     (64 * 1024 * 1024)  // Max file size in RAM, and for fs_load()
 #define FS_CARD_PATH    "/sd"
 
 typedef enum {
@@ -44,6 +44,8 @@ typedef struct fs_node {
                                 // it if it is a directory
     int on_card;                // It is on the SD card. Then it is described by this,
     fat_file_t card;            // and not by data, size and capacity.
+    unsigned long id;           // Another number for every file in RAM
+    unsigned long changed;      // When, in microseconds since 1970. Also only for RAM.
 } fs_node_t;
 
 // Initialize filesystem with root directory
@@ -84,17 +86,18 @@ long fs_load(const char *path, void **data);
 // can also be removed while a process is in it. Then it is empty, nothing can be
 // created in it, and the process can only leave it with an absolute path.
 
-#define FS_MAX_OPEN     16      // Files that a process can have open at once
+#define FS_MAX_OPEN     61      // Files that a process can have open at once
 #define FS_MAX_FDS      (FD_FILES + FS_MAX_OPEN)
 
 struct pipe;
 
-// An open file, or one end of a pipe. Several processes can have the same one, and
+// An open file or folder, one end of a pipe, or a device. Several processes can have the same one, and
 // then they share the offset: what they write comes one after the other.
 typedef struct fs_file {
     unsigned int users;         // How many tables it is in
-    fs_node_t *node;            // The file, or 0 if it is a pipe
+    fs_node_t *node;            // The file or folder, or 0
     struct pipe *pipe;
+    int device;                 // If it is neither: KIND_SERIAL or KIND_NULL
     unsigned long offset;       // Where the next read or write starts
     unsigned int flags;         // OPEN_... from syscall.h
 } fs_file_t;
@@ -121,13 +124,19 @@ void fs_files_destroy(fs_files_t *files);
 // Open a file for the current process. Returns its number, or an error.
 int fs_open(const char *path, unsigned int flags);
 
+// Open KIND_SERIAL or KIND_NULL. Returns its number, or an error.
+int fs_open_device(int kind, unsigned int flags);
+
+// For the copy_fd system call
+int fs_copy_fd(int fd, int to, int exact);
+
 // Create a pipe for the current process. fds gets the number of the end to read
 // from, and then the one to write to. Returns 0, or an error.
 int fs_open_pipe(int fds[2]);
 
 void fs_close(fs_file_t *file);
 
-// These two are for files, not for pipes. They move file->offset.
+// These are only for files, not for pipes. The first two move file->offset.
 
 // Read into the current process's memory. Returns the number of bytes, 0 at the end
 // of the file, or an error.
@@ -136,6 +145,21 @@ long fs_read_open(fs_file_t *file, unsigned long user_buf, unsigned long size);
 // Returns the number of bytes written, which can be less than size if the file gets
 // too big, or an error.
 long fs_write_open(fs_file_t *file, const void *data, unsigned long size);
+
+int fs_resize_open(fs_file_t *file, unsigned long size);    // Returns 0, or an error
+long fs_seek(fs_file_t *file, long offset, int from);       // For the seek system call
+
+// For the read_folder system call. Moves file->offset.
+long fs_read_folder(fs_file_t *file, unsigned long user_entries, unsigned long max);
+
+// For path_info() and fd_info(). Returns 0, or an error.
+int fs_info(const char *path, file_info_t *info);
+void fs_open_info(fs_file_t *file, file_info_t *info);
+
+int fs_set_time(const char *path, unsigned long us);        // Returns 0, or an error
+
+// For the rename system call. Returns 0, or an error.
+int fs_rename(const char *old_path, const char *new_path);
 
 // Fill an array of dir_entry_t (syscall.h) in the current process's memory with
 // what is in a folder. Returns how many entries it has, which can be more than
@@ -152,6 +176,7 @@ int fs_change_dir(const char *path);
 
 // Get the path of the current process's directory. path needs room for FS_PATH_MAX
 // characters. Returns its length, ERR_TOO_BIG, or ERR_NOT_FOUND if the directory is gone.
-int fs_current_path(char *path);
+// dir: the open folder to get it for instead, or 0
+int fs_current_path(char *path, const fs_file_t *dir);
 
 #endif // FS_H

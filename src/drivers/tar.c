@@ -72,10 +72,11 @@ static int get_path(const tar_header_t *h, char *path) {
     return 1;
 }
 
-int tar_unpack(const void *archive, unsigned long max) {
+int tar_unpack(const void *archive, unsigned long max, unsigned long *newest) {
     const unsigned char *bytes = archive;
     unsigned long pos = 0;
     int files = 0;
+    *newest = 0;
 
     while (max - pos >= BLOCK) {
         const tar_header_t *h = (const tar_header_t *)(bytes + pos);
@@ -94,7 +95,13 @@ int tar_unpack(const void *archive, unsigned long max) {
         } else if (h->type == '5') {
             if (!fs_resolve(path)) fs_mkdir(path);
         } else if (h->type == '0' || h->type == '\0') {
-            if (fs_write(path, bytes + pos, size)) files++;
+            unsigned long changed = parse_octal(h->mtime, sizeof(h->mtime));
+            fs_node_t *file = fs_write(path, bytes + pos, size);
+            if (file) {
+                files++;
+                file->changed = changed * 1000000;
+                if (changed > *newest) *newest = changed;
+            }
         }   // Other types are links and extra information
 
         size = (size + BLOCK - 1) & ~(BLOCK - 1UL);

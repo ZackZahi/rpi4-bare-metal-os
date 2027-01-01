@@ -173,6 +173,17 @@ static void mount_card(void) {
     task_create(card_task, "card");
 }
 
+// ========== Clock ==========
+
+// What time is it? `make run` puts that in memory for us. On a real Pi nothing knows, so start
+// at the time when the newest program was built. That is at least not far too early.
+// newest: seconds since 1970
+static void set_first_date(unsigned long newest) {
+    unsigned long date = *(const volatile unsigned long *)START_DATE_ADDR;
+    unsigned long seconds = date >> 32 == START_DATE_MAGIC ? date & 0xFFFFFFFF : newest;
+    clock_set(seconds * 1000000 + timer_get_us());
+}
+
 // ========== Kernel Entry Point ==========
 
 void kernel_main(void) {
@@ -226,7 +237,10 @@ void kernel_main(void) {
 
     // The filesystem's mutex needs the scheduler, so this can't be earlier
     uart_puts("Unpacking programs.tar...\n");
-    int files = tar_unpack((const void *)PROGRAMS_TAR_ADDR, PROGRAMS_TAR_MAX);
+    unsigned long newest;
+    int files = tar_unpack((const void *)PROGRAMS_TAR_ADDR, PROGRAMS_TAR_MAX, &newest);
+    fs_mkdir("/tmp");           // Where programs expect to put temporary files
+    set_first_date(newest);
     if (files > 0) {
         uart_puts("  ");
         uart_put_dec(files);

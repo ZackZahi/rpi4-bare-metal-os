@@ -44,6 +44,10 @@ void page_free_n(void *addr, unsigned int count);
 void *kmalloc(unsigned long size);
 void kfree(void *ptr);
 
+// GCC also calls these by itself, for big structs. The areas must not overlap.
+void *memcpy(void *to, const void *from, unsigned long size);
+void *memset(void *p, int value, unsigned long size);
+
 // Stats
 unsigned long memory_get_total_pages(void);
 unsigned long memory_get_free_pages(void);

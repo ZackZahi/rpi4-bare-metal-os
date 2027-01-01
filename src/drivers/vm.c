@@ -82,6 +82,8 @@ vm_space_t *vm_create(void) {
     space->pages = 0;
     space->heap = 0;
     space->heap_pages = 0;
+    space->stack = PROCESS_END;
+    space->next_map = MAPS_BASE;
     space->l0 = alloc_zeroed_page();
     if (!space->l0) {
         space->in_use = 0;
@@ -175,8 +177,7 @@ static void shrink_heap(vm_space_t *space, unsigned long pages) {
 }
 
 int vm_resize_heap(vm_space_t *space, unsigned long pages) {
-    // One page before the stack stays empty, to notice a stack that grows too big
-    unsigned long end = USER_STACK_BASE - PAGE_SIZE;
+    unsigned long end = MAPS_BASE - PAGE_SIZE;
     unsigned long old = space->heap_pages;
     if (pages <= old) {
         shrink_heap(space, pages);
@@ -194,6 +195,103 @@ int vm_resize_heap(vm_space_t *space, unsigned long pages) {
             return ERR_NO_MEMORY;
         }
         space->heap_pages++;
+    }
+    return 0;
+}
+
+// ---- Memory outside the heap ----
+
+#define TABLE_BYTES (512UL * PAGE_SIZE)         // What one L3 table is for
+
+// Find unused addresses for this many bytes, between start and end. Returns 0 if there
+// are none.
+static unsigned long find_gap(vm_space_t *space, unsigned long size, unsigned long start,
+                              unsigned long end) {
+    unsigned long addr = start;
+    while (start < end && size <= end - start) {
+        if (addr >= start + size) return start;
+        unsigned long *entry = find_entry(space, addr, 0);
+        if (!entry) {
+            addr = (addr & ~(TABLE_BYTES - 1)) + TABLE_BYTES;   // Nothing in this whole table
+        } else {
+            addr += PAGE_SIZE;
+            if (*entry & PT_VALID) start = addr;
+        }
+    }
+    return 0;
+}
+
+unsigned long vm_map(vm_space_t *space, unsigned long pages) {
+    // The pages before and after it stay empty, so a loop that runs past the end is noticed
+    unsigned long end = space->stack - PAGE_SIZE;
+    if (pages == 0 || pages > (end - MAPS_BASE) / PAGE_SIZE - 2 ||
+        pages + KEEP_FREE > memory_get_free_pages())
+        return 0;
+    unsigned long size = (pages + 2) * PAGE_SIZE;
+    // Go on after the last one. There are so many addresses that this rarely gets to the end.
+    unsigned long gap = find_gap(space, size, space->next_map, end);
+    if (!gap) gap = find_gap(space, size, MAPS_BASE, end);
+    if (!gap) return 0;
+    unsigned long addr = gap + PAGE_SIZE;
+    space->next_map = addr + pages * PAGE_SIZE;
+
+    for (unsigned long done = 0; done < pages; done++) {
+        if (memory_get_free_pages() <= KEEP_FREE ||
+            vm_alloc(space, addr + done * PAGE_SIZE, 1, VM_DATA) != 0) {
+            vm_unmap(space, addr, done);
+            return 0;
+        }
+    }
+    return addr;
+}
+
+// If an L3 table is empty now, free it too. Or a program that often gets and returns memory
+// would leave more and more of them.
+static void free_empty_table(vm_space_t *space, unsigned long addr) {
+    unsigned long irq = irq_save();
+    unsigned long *first = find_entry(space, addr & ~(TABLE_BYTES - 1), 0);
+    int used = !first;
+    for (int i = 0; i < 512 && !used; i++) used = (first[i] & PT_VALID) != 0;
+    if (!used) {
+        unsigned long *l1 = entry_target(space->l0[addr >> 39 & 511]);
+        unsigned long *l2 = entry_target(l1[addr >> 30 & 511]);
+        l2[addr >> 21 & 511] = 0;
+        forget_translations(space);
+        page_free(first);
+    }
+    irq_restore(irq);
+}
+
+int vm_unmap(vm_space_t *space, unsigned long addr, unsigned long pages) {
+    if ((addr & (PAGE_SIZE - 1)) || addr < MAPS_BASE || addr >= space->stack ||
+        pages > (space->stack - addr) / PAGE_SIZE)
+        return ERR_ADDRESS;
+
+    unsigned long end = addr + pages * PAGE_SIZE;
+    while (addr < end) {
+        unsigned long table_end = (addr & ~(TABLE_BYTES - 1)) + TABLE_BYTES;
+        unsigned long stop = end < table_end ? end : table_end;
+        unsigned long in_table = addr;
+        int found = 0;
+        while (addr < stop) {
+            // A few at a time with interrupts off, as in shrink_heap()
+            void *unused[64];
+            int count = 0;
+            unsigned long irq = irq_save();
+            unsigned long *entry = find_entry(space, addr, 0);
+            if (!entry) addr = stop;
+            for (; addr < stop && count < 64; addr += PAGE_SIZE, entry++) {
+                if (!(*entry & PT_VALID)) continue;
+                unused[count++] = entry_target(*entry);
+                *entry = 0;
+                space->pages--;
+            }
+            if (count > 0) forget_translations(space);
+            found |= count;
+            while (count > 0) page_free(unused[--count]);
+            irq_restore(irq);
+        }
+        if (found) free_empty_table(space, in_table);
     }
     return 0;
 }

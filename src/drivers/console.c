@@ -52,6 +52,10 @@ static unsigned int read_line(char *text) {
     }
 }
 
+int console_ready(void) {
+    return uart_input_waiting() || (rest.reader == get_current_task()->id && rest.used > 0);
+}
+
 long console_read(unsigned long user_buf, unsigned long size) {
     if (size == 0) return 0;
     char text[LINE_SIZE];

@@ -24,6 +24,10 @@ long pipe_read(pipe_t *pipe, void *data, unsigned long size);
 // Returns 0, or ERR_PIPE if nobody has the reading end open any more.
 int pipe_write(pipe_t *pipe, const void *data, unsigned long size);
 
+// For the fd_ready system call: would reading, or writing PIPE_PIECE bytes, have to wait?
+// Returns READY_...
+int pipe_ready(pipe_t *pipe);
+
 // Close one end, and free the pipe if the other one is closed already. Never
 // waits, so the scheduler can call it for a process that was killed.
 void pipe_close(pipe_t *pipe, int writing_end);

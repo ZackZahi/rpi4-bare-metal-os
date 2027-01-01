@@ -32,7 +32,7 @@ int uart_getc_nonblock(void);       // Non-blocking read (-1 if no data)
 void uart_type(const char *keys, int count);
 int uart_input_waiting(void);       // Are there keys that nobody has read yet?
 
-// For the scheduler: is there a Ctrl+C that nobody has read yet? Then throw it away, with
+// For the scheduler and read_key(): is there a Ctrl+C that nobody has read yet? Then throw it away, with
 // everything typed before it, and return 1. The caller holds scheduler_lock.
 int uart_take_ctrl_c(void);
 

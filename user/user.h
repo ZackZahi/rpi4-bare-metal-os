@@ -79,6 +79,37 @@ static inline int screen_info(screen_info_t *info) {
     return syscall(SYS_SCREEN, (long)info, 0, 0);
 }
 static inline int draw(const screen_area_t *area) { return syscall(SYS_DRAW, (long)area, 0, 0); }
+static inline long seek(int fd, long offset, int from) {
+    return syscall(SYS_SEEK, fd, offset, from);
+}
+static inline int path_info(const char *path, file_info_t *info) {
+    return syscall(SYS_PATHINFO, (long)path, (long)info, 0);
+}
+static inline int fd_info(int fd, file_info_t *info) {
+    return syscall(SYS_FDINFO, fd, (long)info, 0);
+}
+static inline int rename(const char *old_path, const char *new_path) {
+    return syscall(SYS_RENAME, (long)old_path, (long)new_path, 0);
+}
+static inline int resize_file(int fd, unsigned long size) {
+    return syscall(SYS_RESIZE, fd, size, 0);
+}
+static inline int set_file_time(const char *path, unsigned long us) {
+    return syscall(SYS_SETTIME, (long)path, us, 0);
+}
+static inline int copy_fd(int fd, int to, int exact) { return syscall(SYS_COPYFD, fd, to, exact); }
+static inline long read_folder(int fd, dir_entry_t *entries, unsigned long max) {
+    return syscall(SYS_READDIR, fd, (long)entries, max);
+}
+static inline long get_clock(int which)      { return syscall(SYS_CLOCK, which, 0, 0); }
+static inline int set_clock(unsigned long us) { return syscall(SYS_SETCLOCK, us, 0, 0); }
+// Below 0, the address is an error
+static inline long map_memory(unsigned long size) { return syscall(SYS_MAP, size, 0, 0); }
+static inline int unmap_memory(void *address, unsigned long size) {
+    return syscall(SYS_UNMAP, (long)address, size, 0);
+}
+static inline int fd_ready(int fd)           { return syscall(SYS_READY, fd, 0, 0); }
+static inline int raw_output(int on)         { return syscall(SYS_RAWOUT, on, 0, 0); }
 static inline void sleep_ms(unsigned int ms) { syscall(SYS_SLEEP, ms, 0, 0); }
 static inline int getpid(void)               { return syscall(SYS_GETPID, 0, 0, 0); }
 static inline void yield(void)               { syscall(SYS_YIELD, 0, 0, 0); }

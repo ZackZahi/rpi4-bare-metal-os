@@ -38,6 +38,8 @@ void user_mode_init_core(void) {
     unsigned long sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr &= ~(1UL << 9);
+    // DZE (bit 14): it may use the instruction that zeroes a whole cache line
+    sctlr |= 1UL << 14;
     asm volatile("msr sctlr_el1, %0\n"
                  "isb" :: "r"(sctlr));
 }
@@ -87,8 +89,8 @@ static long copy_path(char *path, unsigned long user_path) {
     return size >= 0 ? 0 : size == ERR_TOO_BIG ? ERR_NAME : size;
 }
 
-// The file that a program means by fd. 0 if it has none with that number, or if that
-// is the serial port.
+// The file that a program means by fd. 0 if it has none with that number. For the first
+// three, that means the serial port.
 static fs_file_t *get_file(unsigned long fd) {
     return fd < FS_MAX_FDS ? get_current_task()->files->file[fd] : 0;
 }
@@ -96,20 +98,39 @@ static fs_file_t *get_file(unsigned long fd) {
 static long sys_kind(unsigned long fd) {
     fs_file_t *file = get_file(fd);
     if (!file) return fd < FD_FILES ? KIND_SERIAL : ERR_NOT_OPEN;
-    return file->pipe ? KIND_PIPE : KIND_FILE;
+    if (!file->node) return file->pipe ? KIND_PIPE : file->device;
+    return file->node->type == FS_DIR ? KIND_FOLDER : KIND_FILE;
+}
+
+// Is this path one of the devices? They are in no folder. Returns KIND_..., or -1.
+static int device_path(const char *path) {
+    static const char *const paths[] = { PATH_NULL, PATH_SERIAL };
+    static const int kinds[] = { KIND_NULL, KIND_SERIAL };
+    for (int i = 0; i < 2; i++) {
+        int n = 0;
+        while (path[n] && path[n] == paths[i][n]) n++;
+        if (path[n] == paths[i][n]) return kinds[i];
+    }
+    return -1;
 }
 
 static long sys_open(unsigned long user_path, unsigned long flags) {
-    if (flags & ~(OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE | OPEN_APPEND))
+    if (flags & ~(OPEN_READ | OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE | OPEN_APPEND | OPEN_NEW |
+                  OPEN_FOLDER))
         return ERR_ARGUMENT;
     if (!(flags & (OPEN_READ | OPEN_WRITE))) return ERR_ARGUMENT;
-    if (!(flags & OPEN_WRITE) && (flags & ~OPEN_READ)) return ERR_ARGUMENT;
+    if ((flags & OPEN_FOLDER) && flags != (OPEN_READ | OPEN_FOLDER)) return ERR_ARGUMENT;
+    if (!(flags & OPEN_WRITE) && (flags & ~(OPEN_READ | OPEN_FOLDER))) return ERR_ARGUMENT;
+    if ((flags & OPEN_NEW) && !(flags & OPEN_CREATE)) return ERR_ARGUMENT;
 
     char path[FS_PATH_MAX];
     long error = copy_path(path, user_path);
     if (error) return error;
 
-    return fs_open(path, flags);
+    int device = device_path(path);
+    if (device < 0) return fs_open(path, flags);
+    if (flags & OPEN_FOLDER) return ERR_NOT_FOLDER;
+    return flags & OPEN_NEW ? ERR_EXISTS : fs_open_device(device, flags);
 }
 
 static long sys_pipe(unsigned long user_fds) {
@@ -136,10 +157,11 @@ static long sys_close(unsigned long fd) {
 
 static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
     fs_file_t *file = get_file(fd);
-    if (!file && fd == FD_KEYBOARD)
-        return task_is_foreground() ? console_read(buf, size) : ERR_KEYBOARD;
-    if (!file || !(file->flags & OPEN_READ)) return ERR_NOT_OPEN;
-    if (size == 0) return 0;
+    if (file ? !(file->flags & OPEN_READ) : fd != FD_KEYBOARD) return ERR_NOT_OPEN;
+    long kind = sys_kind(fd);
+    if (kind == KIND_SERIAL) return task_is_foreground() ? console_read(buf, size) : ERR_KEYBOARD;
+    if (kind == KIND_FOLDER) return ERR_IS_FOLDER;
+    if (size == 0 || kind == KIND_NULL) return 0;
     if (!file->pipe) return fs_read_open(file, buf, size);
 
     char piece[PIPE_PIECE];
@@ -148,9 +170,10 @@ static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
 }
 
 static void print_piece(const char *piece, unsigned long n) {
+    int raw = get_current_task()->raw_output;
     uart_lock();
     for (unsigned long i = 0; i < n; i++) {
-        if (piece[i] == '\n') uart_putc('\r');
+        if (piece[i] == '\n' && !raw) uart_putc('\r');
         uart_putc(piece[i]);
     }
     uart_unlock();
@@ -160,21 +183,22 @@ static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
     fs_file_t *file = get_file(fd);
     if (file ? !(file->flags & OPEN_WRITE) : fd != FD_OUTPUT && fd != FD_ERRORS)
         return ERR_NOT_OPEN;
+    long kind = sys_kind(fd);
 
     // Small pieces for the serial port, because interrupts are off while
     // uart_lock() is held. A piece is printed whole, so a short line can't get
     // mixed with others.
     char piece[PIPE_PIECE];
-    unsigned long max = file ? sizeof(piece) : 128;
+    unsigned long max = kind == KIND_SERIAL ? 128 : sizeof(piece);
     unsigned long done = 0;
     while (done < size) {
         unsigned long n = size - done;
         if (n > max) n = max;
         long result = vm_copy_from_user(piece, buf + done, n);
         if (result == 0) {
-            if (!file)           print_piece(piece, n);
-            else if (file->pipe) result = pipe_write(file->pipe, piece, n);
-            else                 result = fs_write_open(file, piece, n);
+            if (kind == KIND_SERIAL)    print_piece(piece, n);
+            else if (kind == KIND_PIPE) result = pipe_write(file->pipe, piece, n);
+            else if (kind == KIND_FILE) result = fs_write_open(file, piece, n);
         }
         // If a part was written, that is the result. The next call will give the error.
         if (result < 0) return done ? (long)done : result;
@@ -280,9 +304,10 @@ static long sys_change_dir(unsigned long user_path) {
     return fs_change_dir(path);
 }
 
-static long sys_get_dir(unsigned long buf, unsigned long size) {
+static long sys_get_dir(unsigned long buf, unsigned long size, unsigned long fd) {
     char path[FS_PATH_MAX];
-    long length = fs_current_path(path);
+    if (fd != 0 && sys_kind(fd) != KIND_FOLDER) return ERR_NOT_FOLDER;
+    long length = fs_current_path(path, fd != 0 ? get_file(fd) : 0);
     if (length < 0) return length;
     if ((unsigned long)length >= size) return ERR_TOO_BIG;
     return vm_copy_to_user(buf, path, length + 1) == 0 ? length : ERR_ADDRESS;
@@ -311,9 +336,15 @@ static long sys_catch_ctrl_c(unsigned long on) {
 }
 
 static long sys_read_key(unsigned long flags) {
-    if (flags & ~KEY_NOWAIT) return ERR_ARGUMENT;
+    if (flags > KEY_ONLY_CTRL_C) return ERR_ARGUMENT;
     if (!task_is_foreground()) return ERR_KEYBOARD;
-    if (!(flags & KEY_NOWAIT)) return uart_getc();
+    if (flags == KEY_ONLY_CTRL_C) {
+        unsigned long irq = sched_lock("read_key");
+        int pressed = uart_take_ctrl_c();
+        spin_unlock_irqrestore(&scheduler_lock, irq);
+        return pressed ? KEY_CTRL_C : KEY_NONE;
+    }
+    if (flags != KEY_NOWAIT) return uart_getc();
     int key = uart_getc_nonblock();
     return key < 0 ? KEY_NONE : key;
 }
@@ -371,6 +402,129 @@ static long sys_draw(unsigned long user_area) {
     return screen_draw(&area);
 }
 
+// ---- More about files ----
+
+static long sys_seek(unsigned long fd, long offset, unsigned long from) {
+    long kind = sys_kind(fd);
+    if (kind < 0) return kind;
+    if (kind == KIND_NULL) return 0;
+    if (kind != KIND_FILE && kind != KIND_FOLDER) return ERR_NO_POSITION;
+    if (from > SEEK_FROM_END) return ERR_ARGUMENT;
+    return fs_seek(get_file(fd), offset, from);
+}
+
+static void device_info(int kind, file_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    info->kind = kind;
+    info->id = kind;            // No file has such a low one and disk 2
+    info->disk = 2;
+}
+
+static long sys_path_info(unsigned long user_path, unsigned long user_info) {
+    char path[FS_PATH_MAX];
+    long error = copy_path(path, user_path);
+    if (error) return error;
+    file_info_t info;
+    int device = device_path(path);
+    if (device >= 0) device_info(device, &info);
+    else if ((error = fs_info(path, &info)) != 0) return error;
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
+static long sys_fd_info(unsigned long fd, unsigned long user_info) {
+    long kind = sys_kind(fd);
+    if (kind < 0) return kind;
+    fs_file_t *file = get_file(fd);
+    file_info_t info;
+    if (kind == KIND_FILE || kind == KIND_FOLDER) {
+        fs_open_info(file, &info);
+    } else {
+        device_info(kind, &info);
+        info.flags = file ? file->flags : fd == FD_KEYBOARD ? OPEN_READ : OPEN_WRITE;
+    }
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
+static long sys_rename(unsigned long user_old, unsigned long user_new) {
+    char old_path[FS_PATH_MAX], new_path[FS_PATH_MAX];
+    long error = copy_path(old_path, user_old);
+    if (!error) error = copy_path(new_path, user_new);
+    if (error) return error;
+    return fs_rename(old_path, new_path);
+}
+
+static long sys_resize_file(unsigned long fd, unsigned long size) {
+    if (sys_kind(fd) < 0) return ERR_NOT_OPEN;
+    if (sys_kind(fd) != KIND_FILE) return ERR_ARGUMENT;
+    fs_file_t *file = get_file(fd);
+    return file->flags & OPEN_WRITE ? fs_resize_open(file, size) : ERR_NOT_OPEN;
+}
+
+static long sys_set_file_time(unsigned long user_path, unsigned long us) {
+    char path[FS_PATH_MAX];
+    long error = copy_path(path, user_path);
+    if (error) return error;
+    return fs_set_time(path, us);
+}
+
+static long sys_copy_fd(unsigned long fd, unsigned long to, unsigned long exact) {
+    if (sys_kind(fd) < 0) return ERR_NOT_OPEN;
+    if (to >= FS_MAX_FDS || exact > 1) return ERR_ARGUMENT;
+    return fs_copy_fd(fd, to, exact);
+}
+
+static long sys_read_folder(unsigned long fd, unsigned long user_entries, unsigned long max) {
+    long kind = sys_kind(fd);
+    if (kind != KIND_FOLDER) return kind < 0 ? kind : ERR_NOT_FOLDER;
+    return fs_read_folder(get_file(fd), user_entries, max);
+}
+
+static long sys_ready(unsigned long fd) {
+    long kind = sys_kind(fd);
+    if (kind < 0) return kind;
+    if (kind == KIND_PIPE) return pipe_ready(get_file(fd)->pipe);
+    if (kind == KIND_SERIAL)
+        return READY_WRITE | (task_is_foreground() && console_ready() ? READY_READ : 0);
+    return READY_READ | READY_WRITE;
+}
+
+// ---- Time and memory ----
+
+static long sys_clock(unsigned long which) {
+    switch (which) {
+        case CLOCK_DATE:    return clock_get();
+        case CLOCK_UPTIME:  return timer_get_us();
+        case CLOCK_PROGRAM: return process_time_us();
+        default:            return ERR_ARGUMENT;
+    }
+}
+
+static long sys_set_clock(unsigned long us) {
+    if (us > 1UL << 62) return ERR_ARGUMENT;
+    clock_set(us);
+    return 0;
+}
+
+static long sys_map(unsigned long size) {
+    if (size == 0) return ERR_ARGUMENT;
+    if (size > PROCESS_END - MAPS_BASE) return ERR_NO_MEMORY;
+    unsigned long addr;
+    while ((addr = vm_map(get_current_task()->space, (size + PAGE_SIZE - 1) / PAGE_SIZE)) == 0)
+        if (!cleaner_wait()) return ERR_NO_MEMORY;
+    return addr;
+}
+
+static long sys_unmap(unsigned long addr, unsigned long size) {
+    if (size > PROCESS_END - MAPS_BASE) return ERR_ADDRESS;
+    return vm_unmap(get_current_task()->space, addr, (size + PAGE_SIZE - 1) / PAGE_SIZE);
+}
+
+static long sys_raw_output(unsigned long on) {
+    if (on > 1) return ERR_ARGUMENT;
+    get_current_task()->raw_output = on;
+    return 0;
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c,
                        unsigned long d) {
     switch (number) {
@@ -389,7 +543,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_REMOVE: return sys_remove(a);
         case SYS_MAKEDIR: return sys_make_dir(a);
         case SYS_CHDIR:  return sys_change_dir(a);
-        case SYS_GETDIR: return sys_get_dir(a, b);
+        case SYS_GETDIR: return sys_get_dir(a, b, c);
         case SYS_TASKS:  return sys_list_tasks(a, b);
         case SYS_KILL:   return sys_kill(a);
         case SYS_CATCH:  return sys_catch_ctrl_c(a);
@@ -400,6 +554,20 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_HEAP:   return sys_heap(a);
         case SYS_SCREEN: return sys_screen(a);
         case SYS_DRAW:   return sys_draw(a);
+        case SYS_SEEK:   return sys_seek(a, b, c);
+        case SYS_PATHINFO: return sys_path_info(a, b);
+        case SYS_FDINFO: return sys_fd_info(a, b);
+        case SYS_RENAME: return sys_rename(a, b);
+        case SYS_RESIZE: return sys_resize_file(a, b);
+        case SYS_SETTIME: return sys_set_file_time(a, b);
+        case SYS_COPYFD: return sys_copy_fd(a, b, c);
+        case SYS_READDIR: return sys_read_folder(a, b, c);
+        case SYS_CLOCK:  return sys_clock(a);
+        case SYS_SETCLOCK: return sys_set_clock(a);
+        case SYS_MAP:    return sys_map(a);
+        case SYS_UNMAP:  return sys_unmap(a, b);
+        case SYS_READY:  return sys_ready(a);
+        case SYS_RAWOUT: return sys_raw_output(a);
         default:         return ERR_ARGUMENT;
     }
 }

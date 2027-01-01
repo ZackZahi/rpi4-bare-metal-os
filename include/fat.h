@@ -12,13 +12,14 @@
 #ifndef FAT_H
 #define FAT_H
 
-#define FAT_NAME_MAX 32         // With the 0 at the end. Same as FS_NAME_MAX.
+#define FAT_NAME_MAX 256        // With the 0 at the end. Same as FS_NAME_MAX.
 
 // A file or folder on the card
 typedef struct {
     unsigned int first;         // Its first cluster, or 0 if it has none
     unsigned int size;          // In bytes. 0 for a folder.
     int read_only;
+    unsigned int changed;       // When, in seconds since 1970
     // Its entry in the folder that it is in. sector is 0 if it has none: it was
     // deleted, or it is the root.
     unsigned int sector, offset;
@@ -58,7 +59,20 @@ int fat_remove(fat_file_t *dir, fat_file_t *file);
 // size: from its fat_file_t.
 void fat_free(unsigned int first, unsigned int size);
 
+// Give a file or folder another name, and maybe put it in another folder. from, to: the
+// folder that it is in, and the new one. target: 0, or what has that name now, which must
+// be of the same kind, and an empty folder if it is one. This takes its place, and its
+// content is still there until fat_free(). Returns 0, or an error.
+int fat_rename(fat_file_t *from, fat_file_t *file, int is_dir, fat_file_t *to, const char *name,
+               fat_file_t *target);
+
 int fat_truncate(fat_file_t *file);     // Make it empty. Returns 0, or an error.
+
+// Cut off the end of a file. size: less than it has now. Returns 0, or an error.
+int fat_shrink(fat_file_t *file, unsigned int size);
+
+// Change when a file was changed, in seconds since 1970. Returns 0, or an error.
+int fat_set_time(fat_file_t *file, unsigned long seconds);
 
 // Get the content at an offset, which must be before the end of the file. *data
 // points into the cache, until the next call here. wanted: how much the caller will

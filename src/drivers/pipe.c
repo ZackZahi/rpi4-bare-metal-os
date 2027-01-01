@@ -82,6 +82,14 @@ int pipe_write(pipe_t *pipe, const void *data, unsigned long size) {
     }
 }
 
+int pipe_ready(pipe_t *pipe) {
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    int ready = (pipe->count > 0 || !pipe->write_open ? READY_READ : 0) |
+                (PIPE_SIZE - pipe->count >= PIPE_PIECE || !pipe->read_open ? READY_WRITE : 0);
+    spin_unlock_irqrestore(&scheduler_lock, flags);
+    return ready;
+}
+
 void pipe_close(pipe_t *pipe, int writing_end) {
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
     if (writing_end) pipe->write_open = 0;
