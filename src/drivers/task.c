@@ -34,6 +34,8 @@
 //     memory is freed once no core uses those tables any more. That happens with
 //     interrupts off, so if it has much memory, the cleaner does it. This is a
 //     task that isn't in task_pool, so ps doesn't show it and nobody can kill it.
+//   - The kernel doesn't use the floating point registers, so they aren't in the
+//     trapframe. Switching from or to a process saves or loads them (fp.S).
 //   - One process at a time has the keyboard: the foreground process. The kernel's
 //     own task (task 0) lends it to the shell, which lends it to a program that it
 //     starts, and so on. When one of them ends, the keyboard goes back to its
@@ -109,6 +111,11 @@ typedef struct {
 // In vectors.S: save this task and run the next one. Call with scheduler_lock
 // held and IRQs off. Comes back, maybe on another core, with the lock released.
 void sched_switch(void);
+
+// In fp.S
+void fp_save(fp_state_t *state);
+void fp_load(const fp_state_t *state);
+void fp_clear(fp_state_t *state);
 
 // ---- Current task ----
 // Kept in TPIDR_EL1, a register each core has its own copy of. Reading it is
@@ -406,6 +413,7 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->lender = 0;
     task->survives_ctrl_c = 0;
     task->catches_ctrl_c = 0;
+    fp_clear(&task->fp);        // It shouldn't see what the last program in this slot left
     if (child) {
         child->id = id;
         child->ended = 0;
@@ -658,6 +666,13 @@ static unsigned long switch_from(task_t *prev, unsigned long sp, int interrupted
     next->cpu = core;
     set_current_task(next);
     vm_switch(next->space);
+
+    // Kernel tasks don't touch these registers. A process that has ended has no space
+    // any more, and its numbers aren't needed.
+    if (next != prev) {
+        if (prev->space) fp_save(&prev->fp);
+        if (next->space) fp_load(&next->fp);
+    }
 
     if (next != prev && next != idle)
         smp_get_core_info(core)->tasks_run++;

@@ -106,10 +106,30 @@ void *realloc(void *p, unsigned long size);
 // program with a message.
 void free(void *p);
 
+// ---- math.c ----
+
+#define PI 3.14159265358979323846
+
+static inline double sqrt(double x)  { return __builtin_sqrt(x); }      // One instruction
+static inline double fabs(double x)  { return __builtin_fabs(x); }
+static inline double floor(double x) { return __builtin_floor(x); }
+
+// Angles are in radians. Above a billion, the result is "not a number" (nan).
+double sin(double x);
+double cos(double x);
+double exp(double x);
+double log(double x);           // With base e
+
+// Read a number such as 3.14, -2 or 6.02e23 from the start of a text. Returns the first
+// character after it, or 0 if there is no number. Exact up to 15 digits, if what comes
+// after the e is small. Otherwise the last digit can be off.
+const char *read_double(const char *s, double *value);
+
 // ---- lib.c ----
 
-// Understands %s, %d, %u, %lu, %p and %%. A minus sign and a number, as in %-16s,
-// add spaces after it up to that width. Prints up to 128 characters at a time, so
+// Understands %s, %d, %u, %lu, %p, %f and %%. A minus sign and a number, as in %-16s,
+// add spaces after it up to that width. %.2f prints 2 digits after the point. Without
+// that it is 6, and 20 is the most. Prints up to 128 characters at a time, so
 // a line shorter than that can't get mixed with other output.
 //
 // If the output can't be written, the program ends: the file is full, or it is a

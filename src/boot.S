@@ -41,6 +41,10 @@ at_el2:
 
     msr     vttbr_el2, xzr
 
+    // Don't trap floating point to EL2. This has no guaranteed value at power-on.
+    mov     x0, #0x33ff             // Only the bits that must be 1
+    msr     cptr_el2, x0
+
     // SPSR: EL1h, all exceptions masked
     mov     x0, #0x3c5
     msr     spsr_el2, x0

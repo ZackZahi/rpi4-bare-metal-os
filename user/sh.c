@@ -676,7 +676,7 @@ static const char help[] =
     "  kill IDS        End tasks\n"
     "\nTry these:\n"
     "  burn, sleep MS, hello, keys, echo, spin, repeat, together, private, fault, snoop,\n"
-    "  heaptest\n"
+    "  heaptest, floattest, calc '2 * sin(0.5)'\n"
     "\nCombining commands:\n"
     "  A | B           B reads what A prints\n"
     "  A > FILE        Print to a file. >> adds to the end, 2> is for errors\n"

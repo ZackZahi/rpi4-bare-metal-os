@@ -47,6 +47,79 @@ static void put_number(line_t *line, unsigned long value, unsigned int base) {
         put(line, digits[--n]);
 }
 
+#define MAX_DECIMALS 20
+
+// Print a double with this many digits after the point. Every digit is exact, and the
+// last one is rounded.
+static void put_double(line_t *line, double value, unsigned int decimals) {
+    // value = digits * 2^(exponent - 52)
+    union { double value; unsigned long bits; } d = { value };
+    unsigned long digits = d.bits & 0xFFFFFFFFFFFFFUL;
+    int exponent = (int)(d.bits >> 52 & 0x7FF) - 1023;
+    if (d.bits >> 63) put(line, '-');
+    if (exponent == 1024) {
+        for (const char *s = digits ? "nan" : "inf"; *s; s++) put(line, *s);
+        return;
+    }
+    if (exponent == -1023) exponent++;      // Very close to 0
+    else                   digits |= 1UL << 52;
+    if (decimals > MAX_DECIMALS) decimals = MAX_DECIMALS;
+
+    // The whole part, as one number of 1024 bits: the biggest double has 309 digits
+    unsigned int whole[34] = { 0 };
+    unsigned __int128 fraction = 0;         // In units of 2^-120
+    if (exponent >= 52) {
+        unsigned int shift = exponent - 52;
+        unsigned __int128 moved = (unsigned __int128)digits << shift % 32;
+        for (int i = 0; i < 3; i++)
+            whole[shift / 32 + i] = moved >> 32 * i;
+    } else {
+        unsigned long small = exponent >= 0 ? digits >> (52 - exponent) : 0;
+        // Anything below 2^-68 is 0 in 20 decimals
+        if (exponent >= -68)
+            fraction = ((unsigned __int128)digits << (68 + exponent)) -
+                       ((unsigned __int128)small << 120);
+
+        char text[MAX_DECIMALS];
+        for (unsigned int i = 0; i < decimals; i++) {
+            fraction *= 10;
+            text[i] = fraction >> 120;
+            fraction &= ((unsigned __int128)1 << 120) - 1;
+        }
+        // Round. Exactly halfway, the last digit becomes even, as in C.
+        int odd = (decimals ? text[decimals - 1] : small) & 1;
+        unsigned __int128 half = (unsigned __int128)1 << 119;
+        if (fraction > half || (fraction == half && odd)) {
+            int i = decimals - 1;
+            for (; i >= 0 && text[i] == 9; i--) text[i] = 0;
+            if (i >= 0) text[i]++;
+            else        small++;
+        }
+        put_number(line, small, 10);
+        if (decimals) put(line, '.');
+        for (unsigned int i = 0; i < decimals; i++) put(line, '0' + text[i]);
+        return;
+    }
+
+    // Divide by 10 until nothing is left. The last digit comes out first.
+    char text[310];
+    int n = 0, top = 33;
+    while (1) {
+        while (top >= 0 && whole[top] == 0) top--;
+        if (top < 0) break;
+        unsigned long rest = 0;
+        for (int i = top; i >= 0; i--) {
+            rest = rest << 32 | whole[i];
+            whole[i] = rest / 10;
+            rest %= 10;
+        }
+        text[n++] = '0' + rest;
+    }
+    while (n > 0) put(line, text[--n]);
+    if (decimals) put(line, '.');
+    while (decimals--) put(line, '0');
+}
+
 static void print(int fd, const char *format, __builtin_va_list args) {
     line_t line;
     line.fd = fd;
@@ -64,8 +137,16 @@ static void print(int fd, const char *format, __builtin_va_list args) {
             for (format++; *format >= '0' && *format <= '9'; format++)
                 width = width * 10 + (*format - '0');
         unsigned long end = line.total + width;
+        int decimals = -1;
+        if (*format == '.')
+            for (decimals = 0, format++; *format >= '0' && *format <= '9'; format++)
+                decimals = decimals * 10 + (*format - '0');
 
-        if (*format == 's') {
+        if (*format == 'f') {
+            put_double(&line, __builtin_va_arg(args, double), decimals < 0 ? 6 : decimals);
+        } else if (decimals >= 0) {
+            break;      // Not supported
+        } else if (*format == 's') {
             for (const char *s = __builtin_va_arg(args, const char *); *s; s++)
                 put(&line, *s);
         } else if (*format == 'd') {

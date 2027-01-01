@@ -26,11 +26,13 @@ _Static_assert(SYSTEM_CORES == NUM_CORES, "programs need to see every core");
 
 void user_mode_init_core(void) {
     // These have no guaranteed value at power-on. Zero means that user mode may
-    // not use the timer registers, FP/SIMD (the scheduler doesn't save those
-    // registers) or the performance counters. Trying stops the process.
+    // not use the timer registers or the performance counters. Trying stops the process.
     asm volatile("msr cntkctl_el1, xzr\n"
-                 "msr cpacr_el1, xzr\n"
                  "msr pmuserenr_el0, xzr");
+
+    // FPEN (bits 20 and 21): user mode may use floating point and SIMD, and the
+    // scheduler may save those registers (fp.S)
+    asm volatile("msr cpacr_el1, %0" :: "r"(3UL << 20));
 
     // UMA (bit 9) would let user mode turn off interrupts, and so keep the core
     unsigned long sctlr;

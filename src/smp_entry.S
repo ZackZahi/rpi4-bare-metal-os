@@ -35,6 +35,10 @@ secondary_entry:
     msr     cntvoff_el2, xzr
     msr     vttbr_el2, xzr
 
+    // Don't trap floating point to EL2
+    mov     x0, #0x33ff
+    msr     cptr_el2, x0
+
     // SPSR: EL1h, all exceptions masked
     mov     x0, #0x3c5
     msr     spsr_el2, x0

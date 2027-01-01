@@ -7,11 +7,20 @@ DRIVER_DIR = $(SRC_DIR)/drivers
 INC_DIR = include
 BUILD_DIR = build
 
-CFLAGS = -Wall -O2 -ffreestanding -nostdinc -nostdlib -nostartfiles -mcpu=cortex-a72 -mgeneral-regs-only -mstrict-align -I$(INC_DIR)
+CFLAGS = -Wall -O2 -ffreestanding -nostdinc -nostdlib -nostartfiles -mcpu=cortex-a72 -mstrict-align -I$(INC_DIR)
+
+# Only programs use floating point. The kernel must not touch those registers, because
+# it doesn't save them when it interrupts a program (see src/fp.S).
+KERNEL_CFLAGS = $(CFLAGS) -mgeneral-regs-only
+
+# For programs: sqrt() is just the CPU's instruction
+USER_CFLAGS = $(CFLAGS) -fno-math-errno
+
 ASMFLAGS =
 
 OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/vectors.o \
+       $(BUILD_DIR)/fp.o \
        $(BUILD_DIR)/kernel.o \
        $(BUILD_DIR)/monitor.o \
        $(BUILD_DIR)/uart.o \
@@ -45,7 +54,7 @@ OBJS = $(BUILD_DIR)/boot.o \
 # loaded next to the kernel, which unpacks it into its filesystem (tar.h).
 USER_DIR = user
 USER_BUILD = $(BUILD_DIR)/user
-USER_LIB = lib malloc
+USER_LIB = lib malloc math
 USER_PROGRAMS = $(filter-out $(USER_LIB),$(patsubst $(USER_DIR)/%.c,%,$(wildcard $(USER_DIR)/*.c)))
 USER_ELFS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.elf)
 
@@ -62,16 +71,16 @@ $(BUILD_DIR) $(USER_BUILD):
 	mkdir -p $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
-	$(ARMGNU)-gcc $(CFLAGS) -c $< -o $@
+	$(ARMGNU)-gcc $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(DRIVER_DIR)/%.c | $(BUILD_DIR)
-	$(ARMGNU)-gcc $(CFLAGS) -c $< -o $@
+	$(ARMGNU)-gcc $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.S | $(BUILD_DIR)
 	$(ARMGNU)-gcc $(ASMFLAGS) -c $< -o $@
 
 $(USER_BUILD)/%.o: $(USER_DIR)/%.c | $(USER_BUILD)
-	$(ARMGNU)-gcc $(CFLAGS) -c $< -o $@
+	$(ARMGNU)-gcc $(USER_CFLAGS) -c $< -o $@
 
 $(USER_BUILD)/%.o: $(USER_DIR)/%.S | $(USER_BUILD)
 	$(ARMGNU)-gcc $(ASMFLAGS) -I$(INC_DIR) -c $< -o $@

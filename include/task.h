@@ -34,6 +34,15 @@ typedef struct {
     process_end_t end;
 } child_t;
 
+// The floating point registers of a program (see src/fp.S)
+typedef struct {
+    unsigned long v[32][2];     // 128 bits each
+    unsigned long fpsr;         // Status
+    unsigned long fpcr;         // Settings, such as how to round
+} __attribute__((aligned(16))) fp_state_t;
+
+_Static_assert(sizeof(fp_state_t) == 33 * 16, "fp.S uses this layout");
+
 typedef struct task {
     unsigned long sp;
     unsigned long stack[1024];  // 8KB stack. For a process, only kernel code uses it.
@@ -62,6 +71,7 @@ typedef struct task {
     unsigned int lender;        // Who gets the keyboard back from its job. 0 is the kernel.
     int survives_ctrl_c;        // While it has lent out the keyboard
     int catches_ctrl_c;         // While it has the keyboard itself
+    fp_state_t fp;              // While it isn't on a core
 } task_t;
 
 // Scheduler API

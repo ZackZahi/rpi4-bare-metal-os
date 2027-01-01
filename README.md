@@ -13,6 +13,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Arguments, keyboard and files for programs** — the shell passes arguments, waits for the program, and Ctrl+C stops it
 * ✅ **Programs that start programs** — and wait for them, list and end tasks, and work with folders. The shell is one of them
 * ✅ **Memory on demand** — programs have `malloc()`, `calloc()`, `realloc()` and `free()`, up to all the RAM there is
+* ✅ **Floating point for programs** — `float`, `double` and SIMD, `printf("%.2f")`, and functions such as `sin()` and `log()`
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -45,6 +46,7 @@ rpi4-bare-metal-os/
 │   ├── vectors.S           - Exception vectors (IRQ trapframe save/restore)
 │   ├── context.S           - Context switch (trapframe-based)
 │   ├── smp_entry.S         - Secondary core trampoline (EL2→EL1, MMU, stack)
+│   ├── fp.S                - Saves and loads the floating point registers
 │   ├── kernel.c            - Kernel main, IRQ handler, starts the shell
 │   ├── monitor.c           - Small console in the kernel, to test its parts
 │   └── drivers/
@@ -75,14 +77,16 @@ rpi4-bare-metal-os/
 │   ├── start.S             - First code of every program: calls main(), then exit
 │   ├── user.h, lib.c       - System calls, printf and other helpers
 │   ├── malloc.c            - malloc, calloc, realloc and free
+│   ├── math.c              - sin, cos, exp, log, and reading numbers such as 3.14
 │   ├── user.ld             - Linker script for programs
 │   ├── sh.c                - The shell
 │   ├── ls.c, cat.c, write.c, note.c, copy.c, touch.c, rm.c, mkdir.c, rmdir.c
 │   ├── grep.c, head.c, sort.c, wc.c, more.c - For the output of other programs
 │   ├── info.c, time.c, mem.c, disk.c, cpus.c, top.c - Show what the system is doing
 │   ├── mandel.c, bounce.c  - Draw on the screen
+│   ├── calc.c              - A calculator
 │   ├── repeat.c, together.c, burn.c - Start other programs
-│   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c, heaptest.c
+│   └── echo.c, keys.c, sleep.c, hello.c, private.c, fault.c, snoop.c, spin.c, heaptest.c, floattest.c
 ├── include/
 │   ├── uart.h
 │   ├── console.h
@@ -149,7 +153,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  35 files
+  37 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
 Looking for a USB keyboard...
@@ -307,6 +311,8 @@ There are no variables, `if` or loops yet.
 | `mandel` | Travel through the Mandelbrot set on the screen |
 | `bounce` | Balls on the screen, until you press a key |
 | `heaptest [ROUNDS]` | Test `malloc()`, `realloc()` and `free()` with random sizes |
+| `calc 'SUM'` | Calculator, such as `calc '2 * (sin(0.5) + 1.25)'`. It knows `+ - * / ( ) pi sqrt sin cos exp log` |
+| `floattest [PROGRAMS [SECONDS]]` | Test that programs don't change each other's floating point numbers |
 
 ### The Kernel's Own Console
 
@@ -435,7 +441,20 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Switching** — the scheduler loads the next task's page tables along with its registers. TLB entries are tagged per process (ASID), so nothing has to be flushed
 * **Heap** — `resize_heap()` makes it bigger or smaller at its end, in pages of 4KB. A process can't take the last 4MB of RAM, so there is always enough left to run a command
 * **Ending** — private memory and page tables are freed when a process exits, is killed, or faults. If that is more than 1MB, a kernel task, the cleaner, does it, so that no core is kept from other work. Whoever needs that memory waits for it
-* **No FP/SIMD** — the scheduler doesn't save those registers, so programs are compiled without them
+* **Floating point** — programs can use the 32 registers for that, which SIMD uses too. Each core has only one set, so when it goes from one program to another, the scheduler saves the 528 bytes of the first and loads those of the next (`fp.S`). A new program starts with zeroes. The kernel is compiled with `-mgeneral-regs-only`, so it never touches them, and system calls and interrupts don't have to save them
+
+### Floating Point in Programs
+
+The CPU adds, multiplies, divides and takes square roots. `user/math.c` does the rest with series, and is right up to the last digit or two of the 16 that a `double` has. Angles are in radians.
+
+`printf()` has `%f` and, for example, `%.2f`, up to 20 digits after the point. Every digit is exact. `read_double()` reads a number such as `3.14` or `6.02e23` from a text. `long double` doesn't work, because the CPU has no instructions for it.
+
+SIMD works on several numbers at once. GCC uses it by itself for some loops, and you can with its vector types:
+
+```
+typedef float four_t __attribute__((vector_size(16)));
+four_t a = { 1, 2, 3, 4 }, b = a * a;       // 4 multiplications in one instruction
+```
 
 ### The Screen's Memory
 
