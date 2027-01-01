@@ -13,5 +13,10 @@ libc/musl-*.tar.gz*
 vim/build/
 vim/vim-*.tar.gz*
 
+# Python (python/python.mk)
+python/build/
+python/cpython-*.tar.gz*
+python/zlib-*.tar.gz*
+
 # macOS
 .DS_Store

@@ -7,7 +7,7 @@
 hidden long __rpi4os_result(long result);
 
 // Start a program. fds: what it gets as 0, 1 and 2. Returns its ID, or a negative errno number.
-hidden long __rpi4os_spawn(const char *path, char *const argv[], const int fds[3]);
+hidden long __rpi4os_spawn(const char *path, char *const argv[], char *const envp[], const int fds[3]);
 
 // From wait4(): how a program ended, as the W... macros of <sys/wait.h> want it
 hidden int __rpi4os_status(const process_end_t *end);

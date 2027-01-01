@@ -1,0 +1,14 @@
+strftime() with %Z: if the program filled in the time itself, as Python does, use the name of the time zone
+that is set, as POSIX says, instead of nothing.
+
+--- a/src/time/__tz.c	2027-01-01 06:50:19.264477272 +0000
++++ b/src/time/__tz.c	2027-01-01 06:50:19.283296298 +0000
+@@ -432,7 +432,7 @@
+ 	do_tzset();
+ 	if (p != __utc && p != __tzname[0] && p != __tzname[1] &&
+ 	    (!zi || (uintptr_t)p-(uintptr_t)abbrevs >= abbrevs_end - abbrevs))
+-		p = "";
++		p = tm->tm_isdst < 0 ? "" : __tzname[tm->tm_isdst > 0];
+ 	UNLOCK(lock);
+ 	return p;
+ }

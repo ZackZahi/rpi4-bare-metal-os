@@ -1,0 +1,31 @@
+The prompt: understand the arrow keys of a USB keyboard too, and complete names from a library that is
+a zip file.
+
+--- a/Lib/_pyrepl/_module_completer.py
++++ b/Lib/_pyrepl/_module_completer.py
+@@ -196,8 +196,10 @@
+                 if self.is_suggestion_match(module_name, prefix)]
+ 
+     def _is_stdlib_module(self, module_info: pkgutil.ModuleInfo) -> bool:
+-        return (isinstance(module_info.module_finder, FileFinder)
+-                and module_info.module_finder.path == self._stdlib_path)
++        finder = module_info.module_finder
++        # The library may be a zip file, and then the finder is a zipimporter
++        path = finder.path if isinstance(finder, FileFinder) else getattr(finder, "archive", None)
++        return path == self._stdlib_path
+ 
+     def find_attributes(
+         self, path: str, prefix: str
+--- a/Lib/_pyrepl/unix_eventqueue.py
++++ b/Lib/_pyrepl/unix_eventqueue.py
+@@ -64,6 +64,10 @@
+         trace('key {key} tiname {terminal_code} keycode {keycode!r}', **locals())
+         if keycode:
+             keycodes[keycode] = key
++            # A keyboard on a USB port always sends ESC [ A for Up. A terminal
++            # on the serial port sends ESC O A in the mode that we ask for.
++            if keycode.startswith(b'\033O'):
++                keycodes.setdefault(b'\033[' + keycode[2:], key)
+     keycodes.update(CTRL_ARROW_KEYCODES)
+     return keycodes
+ 

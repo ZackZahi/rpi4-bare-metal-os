@@ -1,0 +1,84 @@
+subprocess: start programs with posix_spawn(), because there is no fork().
+
+--- a/Lib/subprocess.py
++++ b/Lib/subprocess.py
+@@ -103,7 +103,8 @@
+                     "CREATE_DEFAULT_ERROR_MODE", "CREATE_BREAKAWAY_FROM_JOB"])
+ else:
+     if _can_fork_exec:
+-        from _posixsubprocess import fork_exec as _fork_exec
++        if sys.platform != "rpi4os":    # There is no fork(). See Popen._rpi4os_spawn()
++            from _posixsubprocess import fork_exec as _fork_exec
+         # used in methods that are called by __del__
+         class _del_safe:
+             waitpid = os.waitpid
+@@ -2019,6 +2020,54 @@
+                                  c2pread, c2pwrite,
+                                  errread, errwrite)
+ 
++        def _rpi4os_spawn(self, args, executable, env, preexec_fn, pass_fds, cwd,
++                          gid, gids, uid,
++                          p2cread, p2cwrite,
++                          c2pread, c2pwrite,
++                          errread, errwrite):
++            """Start a program on the Raspberry Pi 4 OS.
++
++            A new program there never gets open files other than 0, 1 and 2, and has
++            no session, user or umask of its own.
++            """
++            for name, value in (('preexec_fn', preexec_fn), ('pass_fds', pass_fds),
++                                ('group', gid), ('extra_groups', gids), ('user', uid)):
++                if value is not None and value != ():
++                    raise ValueError(f"{name} is not supported on this platform")
++
++            file_actions = []
++            moves = [(fd, fd2) for fd, fd2 in ((p2cread, 0), (c2pwrite, 1), (errwrite, 2))
++                     if fd != -1]
++            # The moves happen one after the other. So first make copies of 0, 1 and 2
++            # that no move replaces, or stdout=2, stderr=1 loses one of them.
++            copies = {}
++            for fd, fd2 in moves:
++                if fd <= 2 and fd != fd2 and fd not in copies:
++                    copies[fd] = os.dup(fd)
++            for fd, fd2 in moves:
++                if fd != fd2:
++                    fd = copies.get(fd, fd)
++                file_actions.append((os.POSIX_SPAWN_DUP2, fd, fd2))
++
++            # The program starts in our current folder, so go there for a moment
++            old_cwd = None
++            try:
++                if cwd is not None:
++                    here = os.getcwd()
++                    os.chdir(cwd)
++                    old_cwd = here
++                self.pid = os.posix_spawnp(executable, args, env,
++                                           file_actions=file_actions)
++            finally:
++                if old_cwd is not None:
++                    os.chdir(old_cwd)
++                for fd in copies.values():
++                    os.close(fd)
++            self._child_created = True
++            self._close_pipe_fds(p2cread, p2cwrite,
++                                 c2pread, c2pwrite,
++                                 errread, errwrite)
++
+         def _execute_child(self, args, executable, preexec_fn, close_fds,
+                            pass_fds, cwd, env,
+                            startupinfo, creationflags, shell,
+@@ -2074,6 +2123,14 @@
+                                   errread, errwrite)
+                 return
+ 
++            if sys.platform == "rpi4os":
++                self._rpi4os_spawn(args, executable, env, preexec_fn, pass_fds, cwd,
++                                   gid, gids, uid,
++                                   p2cread, p2cwrite,
++                                   c2pread, c2pwrite,
++                                   errread, errwrite)
++                return
++
+             orig_executable = executable
+ 
+             # For transferring possible exec failure from child to parent.

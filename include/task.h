@@ -71,6 +71,9 @@ typedef struct task {
     unsigned int lender;        // Who gets the keyboard back from its job. 0 is the kernel.
     int survives_ctrl_c;        // While it has lent out the keyboard
     int catches_ctrl_c;         // While it has the keyboard itself
+    unsigned long on_ctrl_c;    // For the on_ctrl_c system call: an address in the program, or 0
+    int interrupted;            // It runs that function now. These are the registers from before:
+    unsigned long before[34];   // x0-x30, PC, processor state, SP
     int raw_output;             // For the raw_output system call
     unsigned short text_rows, text_columns;     // For the text_size system call, 0 = not used
     unsigned long ran;          // How long it was on a core, in timer_get_ticks() units,
@@ -104,7 +107,9 @@ void task_start_service(task_t *task, void (*entry_point)(void), const char *nam
 int process_create(const char *path, int argc, const char *const argv[], int flags,
                    const int *fds, const char **error);
 
-#define PROCESS_ARGS_MAX 4096   // Bytes for the arguments, with 8 for each pointer
+// Bytes for the arguments, with 8 for each pointer. They can also take half of the program's stack
+// at most, and that is 16 KB if the program doesn't ask for more.
+#define PROCESS_ARGS_MAX 32768
 
 // For the wait system call. id: a child of the current process, or WAIT_ANY.
 // Returns the child's ID, 0 if block is 0 and it hasn't ended, or ERR_NO_TASK if
@@ -129,6 +134,12 @@ int task_is_foreground(void);           // Does the current process have the key
 
 // For the catch_ctrl_c system call: does the current process get Ctrl+C as a key?
 void process_catch_ctrl_c(int on);
+
+// For the on_ctrl_c and resume system calls (syscall.h). regs: the trapframe (vectors.S) of the
+// current process, in which process_resume() puts what was interrupted. Returns 0, or -1 if
+// nothing was.
+void process_on_ctrl_c(unsigned long function);
+int process_resume(unsigned long *regs);
 
 unsigned long process_time_us(void);    // How long the current process has used a core
 

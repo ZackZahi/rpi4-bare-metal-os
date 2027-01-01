@@ -265,6 +265,32 @@ static long sys_spawn(unsigned long user_path, unsigned long user_argv, unsigned
     return id;
 }
 
+static long sys_set_environment(unsigned long user_text, unsigned long size) {
+    if (size > ENVIRONMENT_MAX) return ERR_TOO_BIG;
+    fs_files_t *files = get_current_task()->files;
+    mutex_lock(&spawn_mutex);
+    long result = ERR_NO_MEMORY;
+    char *text = kmalloc(size + 1);     // It can't give 0 bytes
+    if (text) result = vm_copy_from_user(text, user_text, size) == 0 ? 0 : ERR_ADDRESS;
+    if (result == 0) {
+        char *old = files->environment;
+        files->environment = text;
+        files->environment_size = size;
+        text = old;
+    }
+    kfree(text);
+    mutex_unlock(&spawn_mutex);
+    return result;
+}
+
+static long sys_get_environment(unsigned long buf, unsigned long size) {
+    fs_files_t *files = get_current_task()->files;
+    if (!files->environment) return ERR_NOT_FOUND;
+    if (size > files->environment_size) size = files->environment_size;
+    if (size && vm_copy_to_user(buf, files->environment, size) != 0) return ERR_ADDRESS;
+    return files->environment_size;
+}
+
 static long sys_wait(unsigned long id, unsigned long user_end, unsigned long flags) {
     if (flags & ~WAIT_NOTHING) return ERR_ARGUMENT;
     // Try the address first: after waiting, the result can't be asked for again
@@ -332,6 +358,12 @@ static long sys_kill(unsigned long id) {
 static long sys_catch_ctrl_c(unsigned long on) {
     if (on > 1) return ERR_ARGUMENT;
     process_catch_ctrl_c(on);
+    return 0;
+}
+
+static long sys_on_ctrl_c(unsigned long function) {
+    // A wrong address does no harm: the process gets a fault when it goes there
+    process_on_ctrl_c(function);
     return 0;
 }
 
@@ -573,6 +605,9 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_READY:  return sys_ready(a);
         case SYS_RAWOUT: return sys_raw_output(a);
         case SYS_TEXTSIZE: return sys_text_size(a, b);
+        case SYS_ONCTRLC: return sys_on_ctrl_c(a);
+        case SYS_SETENV: return sys_set_environment(a, b);
+        case SYS_GETENV: return sys_get_environment(a, b);
         default:         return ERR_ARGUMENT;
     }
 }
@@ -610,7 +645,11 @@ void user_exception_c(unsigned long *regs) {
     asm volatile("msr daifclr, #2" ::: "memory");
 
     if ((esr >> 26 & 0x3F) == 0x15) {   // svc instruction
-        regs[0] = do_syscall(regs[8], regs[0], regs[1], regs[2], regs[3]);
+        // This one replaces all registers
+        if (regs[8] == SYS_RESUME)
+            regs[0] = process_resume(regs) ? ERR_ARGUMENT : (long)regs[0];
+        else
+            regs[0] = do_syscall(regs[8], regs[0], regs[1], regs[2], regs[3]);
     } else {
         // User mode holds no kernel locks, so stopping it here is always safe
         report_fault(esr, far, elr);

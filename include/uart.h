@@ -36,6 +36,9 @@ int uart_input_waiting(void);       // Are there keys that nobody has read yet?
 // everything typed before it, and return 1. The caller holds scheduler_lock.
 int uart_take_ctrl_c(void);
 
+// Is there a Ctrl+C in the queue? The caller holds scheduler_lock.
+int uart_ctrl_c_waiting(void);
+
 // Task 0 calls this twice a second while the shell or a program runs. If the buffer is full
 // and nobody has read a key since the last call, throw its content away.
 // Otherwise a Ctrl+C typed after all that would never be seen.

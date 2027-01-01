@@ -17,6 +17,9 @@ hidden void __rpi4os_send_signal(int signal);		// To this program
 // called and the system call that is busy should fail with EINTR.
 hidden int __rpi4os_interrupted(void);
 
+// While above 0, the library is busy with something that on_ctrl_c (signal.c) could disturb
+extern hidden volatile int __rpi4os_busy;
+
 // Does this program do something else with Ctrl+C than ending?
 hidden int __rpi4os_catches(void);
 hidden void __rpi4os_update_catch(void);		// Tell the kernel

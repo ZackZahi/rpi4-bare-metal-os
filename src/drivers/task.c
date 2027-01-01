@@ -413,6 +413,8 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->lender = 0;
     task->survives_ctrl_c = 0;
     task->catches_ctrl_c = 0;
+    task->on_ctrl_c = 0;
+    task->interrupted = 0;
     task->raw_output = 0;
     task->text_rows = task->text_columns = 0;
     task->ran = 0;
@@ -498,6 +500,9 @@ static int push_args(vm_space_t *space, int argc, const char *const argv[],
     }
     unsigned long array_size = (argc + 1) * sizeof(char *);
     if (array_size > PROCESS_ARGS_MAX - text_size) return fail(ERR_TOO_BIG, "too many arguments", error);
+
+    if (text_size + array_size > (PROCESS_END - space->stack) / 2)
+        return fail(ERR_TOO_BIG, "arguments are too long for this program", error);
 
     unsigned long text = PROCESS_END - text_size;
     unsigned long array = (text - array_size) & ~15UL;  // The stack must be 16-byte aligned
@@ -707,6 +712,26 @@ static int urgent_needs_us(void) {
 
 // From an interrupt: a tick, a sleeping task that is due, or another core
 // asking us to look for work
+// A process that gets Ctrl+C as a key may be busy with something else than reading keys. If it has
+// asked for that, make it call a function. Only if the interrupt came while it ran its own code: in
+// a system call, it is the kernel's state that is in the trapframe at sp.
+static void tell_about_ctrl_c(unsigned long sp) {
+    task_t *task = get_current_task();
+    unsigned long *regs = (unsigned long *)sp;
+    if (!task->on_ctrl_c || !task->space || !task->catches_ctrl_c || task->state == TASK_DEAD ||
+        keyboard.owner != task->job || (regs[32] & 0xF) != 0 || !uart_ctrl_c_waiting())
+        return;
+    // If the function jumped out (longjmp), it never came back to process_resume()
+    if (task->interrupted && regs[33] < task->before[33]) return;
+
+    for (int i = 0; i < 34; i++)
+        task->before[i] = regs[i];
+    task->interrupted = 1;
+    regs[31] = task->on_ctrl_c;
+    regs[32] = 0;               // EL0, IRQs enabled, as when it started
+    regs[33] = (regs[33] & ~0xFUL) - 16;    // Lower than before, for the check above
+}
+
 unsigned long schedule_irq(unsigned long sp, int quantum_over) {
     unsigned int core = smp_core_id();
     task_t *prev = get_current_task();
@@ -720,6 +745,7 @@ unsigned long schedule_irq(unsigned long sp, int quantum_over) {
     int leave = quantum_over || prev == &idle_tasks[core] || prev->state == TASK_DEAD;
     if (leave || urgent_needs_us())
         sp = switch_from(prev, sp, !leave, &remains);
+    tell_about_ctrl_c(sp);
 
     arm_timer();
     spin_unlock(&scheduler_lock);
@@ -1029,6 +1055,19 @@ unsigned long process_time_us(void) {
 
 void process_catch_ctrl_c(int on) {
     get_current_task()->catches_ctrl_c = on;
+}
+
+void process_on_ctrl_c(unsigned long function) {
+    get_current_task()->on_ctrl_c = function;
+}
+
+int process_resume(unsigned long *regs) {
+    task_t *self = get_current_task();
+    if (!self->interrupted) return -1;
+    for (int i = 0; i < 34; i++)
+        regs[i] = self->before[i];
+    self->interrupted = 0;
+    return 0;
 }
 
 // Stop the job that has the keyboard, and the ones that lent it, up to a process that

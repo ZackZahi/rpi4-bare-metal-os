@@ -16,6 +16,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Floating point for programs** — `float`, `double` and SIMD, `printf("%.2f")`, and functions such as `sin()` and `log()`
 * ✅ **C library** — [musl](https://musl.libc.org), so that existing C programs such as Lua can be built for this OS
 * ✅ **vim** — the real [editor](https://www.vim.org), version 9.2, with syntax colors, its help, and filters, on the serial port and on HDMI
+* ✅ **Python** — the real one, [CPython](https://www.python.org) 3.15, with its prompt and most of its standard library
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -43,6 +44,8 @@ brew install qemu
 The first `make` downloads the C library (1MB) from musl.libc.org with `curl`, checks that it is the right file, and builds it. That takes less than a minute, and `make clean` keeps the result. `make C_LIBRARY=no` leaves it out, with the programs that need it.
 
 It also downloads vim (20MB) from github.com, and builds that in a minute or two. Use `make -j8` to have your computer do 8 files at a time. `make VIM=no` leaves it out. It uses `python3` too.
+
+And it downloads Python (35MB) and zlib from github.com. That takes the longest, about 5 minutes with 4 files at a time. It builds Python twice: first a small one for your computer, which compiles the standard library, and then the one for the Pi. `make PYTHON=no` leaves it out.
 
 ## Project Structure
 
@@ -132,6 +135,10 @@ rpi4-bare-metal-os/
 │   ├── vimrc               - Settings for everyone
 │   ├── runtime.txt         - Which of vim's own files to include, such as languages
 │   └── copy_runtime.py     - Copies those
+├── python/
+│   ├── python.mk           - Gets and builds Python, in python/build/
+│   ├── port/, patches/     - What Python needs for this OS
+│   └── make_library.py     - Puts the standard library in a zip file
 ├── tools/rpi4os-cc         - GCC for programs with the C library
 ├── tools/make_sdcard.py    - Makes an empty SD card for QEMU
 ├── sdcard.img              - That card, with your files (not in git)
@@ -245,6 +252,34 @@ Now `/sd/hello` runs that program.
 * **Languages** — C, assembly, Python, shell, Make, Markdown and about 50 others have colors. To add one, see `vim/runtime.txt`
 * **Not there** — `:terminal` and jobs in the background, because there is no `fork()`. Plugins that use those don't work. There are no Python or Lua scripts either, only vim's own language
 
+## Python
+
+`python` starts the prompt. `exit` and Enter, or `Ctrl+D`, leaves it. `python FILE.py` runs a program, and `python -c "print(6 * 7)"` a line.
+
+```
+rpi4:/> vim /sd/hello.py
+rpi4:/> python /sd/hello.py
+```
+
+* **At the prompt** — the arrow keys edit and go back to earlier lines, `Tab` completes names, and `Ctrl+C` stops what runs. Earlier lines are kept in `/sd/.python_history`
+* **Your own modules** — `import` looks in the folder of the program first, and then in `/sd/.local/lib/python3.15/site-packages`. Packages that are only Python work if you copy them there. There is no `pip`, because there is no network
+* **Other programs** — `subprocess` and `os.system()` work. With `shell=True` you get the shell of this OS
+* **asyncio** works, also for starting programs
+
+What doesn't work:
+
+* **Threads** — `threading` can be imported, but starting a thread gives `RuntimeError: can't start new thread`. So `ThreadPoolExecutor`, `asyncio.to_thread()` and `python -m asyncio` don't work, and neither do `multiprocessing` and `os.fork()`
+* **The network** — there is none: no sockets, `urllib`, `http`, `ssl` or `pip`
+* **Packages with C code** — programs can't load libraries while they run, so there is no NumPy and no `ctypes`. What Python needs is built into `python` itself (`python/port/Modules/config.c`)
+* **Modules that need other libraries** — `sqlite3`, `curses`, `readline`, `bz2`, `lzma`, `compression.zstd`, `tkinter`, `turtle`, IDLE, `venv` and `ensurepip` are left out. `zlib`, `gzip` and `zipfile` are there
+* **Files** — no links, permissions or owners. `mmap` can read a file, but not write to it: use `access=mmap.ACCESS_READ` or `ACCESS_COPY`
+* **Starting programs** — no `preexec_fn`, `pass_fds` or `user` in `subprocess`, and no `os.spawn...()`. `terminate()` stops a program right away, like `kill()`
+* **Timers and signals** — `Ctrl+C` handlers work, `signal.alarm()` and `setitimer()` are not there. `os.kill()` stops another program, whatever the signal is
+* **Random numbers** — `random` is fine, but `secrets` and `os.urandom()` are not safe enough for passwords or keys
+* **Time zones and languages** — `zoneinfo` needs the `tzdata` package from PyPI, copied as above. `locale` only knows the C and UTF-8 rules
+
+The standard library is one file, `/usr/lib/python315.zip`, and it is compiled. So an error inside of it shows the file and the line number, but not the line itself. `inspect.getsource()` and the debugger only show the source of your own files.
+
 ## Shell Commands
 
 The shell is a program itself, `/bin/sh`. The prompt shows the current folder (`rpi4:/path>`). Any other program runs when you type its name: `NAME` is the file `/bin/NAME`, and a name with a `/`, such as `./hello`, is the path of a file.
@@ -307,6 +342,7 @@ There are no variables, `if` or loops yet.
 | `ls [FOLDER]` | List what is in a folder |
 | `cat FILES` | Show files, or without arguments, its input (Ctrl+D ends what you type) |
 | `vim FILE` | The editor. See [vim](#vim) |
+| `python [FILE]` | Run a program in Python, or start its prompt. See [Python](#python) |
 | `more FILE` | Show a file one screen at a time. Also `help \| more` |
 | `grep TEXT [FILES]` | Show the lines that contain a text |
 | `head [LINES [FILE]]` | Show the first lines, 10 if you don't say how many |
@@ -460,7 +496,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a stack at the very end. That is 64KB, or what the program asks for when it is linked (`-z stack-size=`), up to 64MB.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info`, `draw`, `seek`, `path_info`, `fd_info`, `rename`, `resize_file`, `set_file_time`, `copy_fd`, `read_folder`, `get_clock`, `set_clock`, `map_memory`, `unmap_memory`, `fd_ready`, `raw_output` and `text_size`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info`, `draw`, `seek`, `path_info`, `fd_info`, `rename`, `resize_file`, `set_file_time`, `copy_fd`, `read_folder`, `get_clock`, `set_clock`, `map_memory`, `unmap_memory`, `fd_ready`, `raw_output`, `text_size`, `on_ctrl_c`, `resume`, `set_environment` and `get_environment`
 * **Errors** — a call that fails returns a number below 0 that says why, such as `ERR_NOT_FOUND` (`include/syscall.h` has the list). `error_text()` turns it into text, so programs can say `can't open x: there is no such file or folder`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
@@ -468,6 +504,8 @@ A process is a task that runs a program in user mode (EL0), with its own page ta
 * **Starting programs** — `spawn()` starts one and returns its ID, and `wait()` sleeps until it has ended and tells how: its exit code, a fault, `kill` or Ctrl+C. A process can have 16 programs that it hasn't waited for. They go on if it ends first
 * **Lending the keyboard** — with `SPAWN_KEYBOARD`, the new program gets the keyboard until it ends. Ctrl+C then stops both, unless the one that lent it used `SPAWN_SURVIVE`, which is meant for shells
 * **Catching Ctrl+C** — after `catch_ctrl_c(1)`, Ctrl+C no longer stops the process while it has the keyboard itself. `read_key()` returns it as key 3, and `read(0, ...)` drops what was typed and returns an empty line. This is for a shell at its prompt. Ctrl+\\ still stops it, in case it hangs
+* **Interrupting a program** — a process that catches Ctrl+C may be busy with something else than reading keys. With `on_ctrl_c()`, the kernel then makes it call a function: when the timer or another interrupt stops the program, `tell_about_ctrl_c()` in `task.c` puts its registers away and sends it there. `resume()` puts them back. The C library uses this for `SIGINT`
+* **Environment** — up to 32KB of text that a process hands down to everything it starts (`set_environment()`). The kernel doesn't look at it
 * **Input and output** — a program reads its input from file 0, and writes to files 1 (output) and 2 (errors). Those are the serial port, unless whoever started it chose others with `spawn_with()`. A program gives them on to those that it starts, and they share the position in the file
 * **Pipes** — `make_pipe()` gives two file numbers: what is written to one can be read from the other. It holds 3900 bytes. Writing waits while it is full, and reading while it is empty. Reading ends when nobody has the writing end open any more. If nobody reads, writing fails, and `printf()` then ends the program
 * **Jobs** — programs that are connected share the keyboard (`SPAWN_JOIN`), so Ctrl+C stops all of them. The shell gets it back when the last one has ended
@@ -578,10 +616,11 @@ The stack is 1MB, and `-Wl,-z,stack-size=BYTES` changes that. `rpi4os.h` has the
 What is different from Linux:
 
 * **Starting programs** — `posix_spawn()`, `system()` and `popen()` work. `fork()` doesn't. `exec...()` starts the new program, waits for it and ends with the same exit code. `system()` uses the shell of this OS, which has no variables, `if` or loops
-* **Environment** — a program always starts with the same variables: `PATH`, `HOME`, `TERM` and `TMPDIR`
-* **Signals** — a program can send them to itself, and handle Ctrl+C as `SIGINT`. The handler only runs when the program reads, writes, sleeps or waits. Ctrl+\\ always stops it
+* **Environment** — what the shell starts always has the same variables: `PATH`, `HOME`, `TERM` and `TMPDIR`. A program can change its own, and what it starts gets those, also if there is a shell in between
+* **Signals** — a program can send them to itself, and handle Ctrl+C as `SIGINT`. That also works while the program only calculates. Ctrl+\\ always stops it
 * **Terminal** — `tcsetattr()` works, also for single keys without echo. The size of the window is what both the terminal on the serial port and the screen on HDMI have room for. The library asks the terminal where its cursor is after moving it far away. `TERM` is `xterm-256color`
 * **Not there** — threads, sockets, links, users, permissions and shared libraries. Functions for them return an error
+* **Timers and signals** — `Ctrl+C` handlers work, `signal.alarm()` and `setitimer()` are not there. `os.kill()` stops another program, whatever the signal is
 * **Random numbers** — `getrandom()` uses the clock. That is enough for games, but not for passwords
 
 ### Adding a Program

@@ -1,0 +1,38 @@
+To see if a file is a terminal, musl asks for the size of its window. Here that means asking the terminal
+on the serial port, which takes time, and its answer can get mixed up with what the user has already
+typed. So ask for something else that only a terminal has.
+
+diff -ru a/src/stdio/__fdopen.c b/src/stdio/__fdopen.c
+--- a/src/stdio/__fdopen.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/stdio/__fdopen.c	2027-01-01 05:42:07.044829336 +0000
+@@ -43,7 +43,7 @@
+ 
+ 	/* Activate line buffered mode for terminals */
+ 	f->lbf = EOF;
+-	if (!(f->flags & F_NOWR) && !__syscall(SYS_ioctl, fd, TIOCGWINSZ, &wsz))
++	if (!(f->flags & F_NOWR) && !__syscall(SYS_ioctl, fd, TIOCGPGRP, &wsz))
+ 		f->lbf = '\n';
+ 
+ 	/* Initialize op ptrs. No problem if some are unneeded. */
+diff -ru a/src/stdio/__stdout_write.c b/src/stdio/__stdout_write.c
+--- a/src/stdio/__stdout_write.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/stdio/__stdout_write.c	2027-01-01 05:42:07.042262654 +0000
+@@ -5,7 +5,7 @@
+ {
+ 	struct winsize wsz;
+ 	f->write = __stdio_write;
+-	if (!(f->flags & F_SVB) && __syscall(SYS_ioctl, f->fd, TIOCGWINSZ, &wsz))
++	if (!(f->flags & F_SVB) && __syscall(SYS_ioctl, f->fd, TIOCGPGRP, &wsz))
+ 		f->lbf = -1;
+ 	return __stdio_write(f, buf, len);
+ }
+diff -ru a/src/unistd/isatty.c b/src/unistd/isatty.c
+--- a/src/unistd/isatty.c	2026-03-20 15:40:00.000000000 +0000
++++ b/src/unistd/isatty.c	2027-01-01 05:42:07.039791547 +0000
+@@ -7,5 +7,5 @@
+ {
+ 	struct winsize wsz;
+ 	/* +1 converts from error status (0/-1) to boolean (1/0) */
+-	return syscall(SYS_ioctl, fd, TIOCGWINSZ, &wsz) + 1;
++	return syscall(SYS_ioctl, fd, TIOCGPGRP, &wsz) + 1;
+ }

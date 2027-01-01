@@ -1037,6 +1037,19 @@ fs_files_t *fs_files_create(const int fds[FD_FILES]) {
     if (!files) return 0;
     fs_files_t *own = get_current_task()->files;    // 0 for the kernel's own task
 
+    files->environment = 0;
+    files->environment_size = 0;
+    if (own && own->environment) {
+        files->environment = kmalloc(own->environment_size + 1);
+        if (!files->environment) {
+            kfree(files);
+            return 0;
+        }
+        files->environment_size = own->environment_size;
+        for (unsigned long i = 0; i < own->environment_size; i++)
+            files->environment[i] = own->environment[i];
+    }
+
     // The caller has all this open itself, so it can't go away meanwhile
     unsigned long flags = spin_lock_irqsave(&node_lock);
     for (int i = 0; i < FS_MAX_FDS; i++) {
@@ -1055,6 +1068,7 @@ void fs_files_destroy(fs_files_t *files) {
     unsigned long flags = spin_lock_irqsave(&node_lock);
     release_node(files->cwd);
     spin_unlock_irqrestore(&node_lock, flags);
+    kfree(files->environment);
     kfree(files);
 }
 

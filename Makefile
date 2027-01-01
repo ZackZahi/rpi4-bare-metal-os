@@ -78,6 +78,13 @@ ifeq ($(VIM),yes)
 VIM_NEEDED = $(VIM_ELF) $(VIM_FILES)/vimrc
 endif
 
+# Python (see python/python.mk). `make PYTHON=no` leaves it out.
+PYTHON = $(C_LIBRARY)
+include python/python.mk
+ifeq ($(PYTHON),yes)
+PYTHON_NEEDED = $(PYTHON_ELF) $(PYTHON_ZIP)
+endif
+
 PROGRAMS_TAR = programs.tar
 PROGRAMS_TAR_ADDR = 0x08000000
 ROOTFS = $(BUILD_DIR)/rootfs
@@ -117,15 +124,23 @@ $(C_ELFS): $(C_BUILD)/%.elf: $(C_DIR)/%.c $(LIBC) libc/program.ld tools/rpi4os-c
 
 # The .elf files in build/user and build/programs have the symbols for debugging. The copies in the
 # archive don't. COPYFILE_DISABLE keeps macOS from adding files of its own.
-$(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS) $(VIM_NEEDED)
+$(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS) $(VIM_NEEDED) $(PYTHON_NEEDED)
 	rm -rf $(ROOTFS)
 	mkdir -p $(ROOTFS)/bin
-	for p in $(USER_ELFS) $(C_ELFS) $(filter %.elf,$(VIM_NEEDED)); do \
+	for p in $(USER_ELFS) $(C_ELFS) $(filter %.elf,$(VIM_NEEDED) $(PYTHON_NEEDED)); do \
 		$(ARMGNU)-strip -o $(ROOTFS)/bin/$$(basename $$p .elf) $$p || exit 1; \
 	done
+	mkdir -p $(ROOTFS)/etc
+	echo "root:x:0:0:root:/sd:/bin/sh" > $(ROOTFS)/etc/passwd
+	echo "root:x:0:" > $(ROOTFS)/etc/group
 ifneq ($(VIM_NEEDED),)
 	mkdir -p $(ROOTFS)/usr/share
 	cp -Rp $(VIM_FILES) $(ROOTFS)/usr/share/vim
+endif
+ifneq ($(PYTHON_NEEDED),)
+	mkdir -p $(ROOTFS)/usr/lib/python$(PYTHON_SHORT)/lib-dynload
+	cp $(PYTHON_ZIP) $(ROOTFS)/usr/lib/
+	cp $(PYTHON_SRC)/Lib/os.py $(PYTHON_SRC)/LICENSE $(ROOTFS)/usr/lib/python$(PYTHON_SHORT)/
 endif
 	COPYFILE_DISABLE=1 tar --format=ustar -cf $@ -C $(ROOTFS) $$(ls $(ROOTFS))
 

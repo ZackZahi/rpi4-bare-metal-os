@@ -268,6 +268,12 @@ int uart_take_ctrl_c(void) {
     return 0;
 }
 
+int uart_ctrl_c_waiting(void) {
+    for (unsigned int n = 0; n < rx_queue.count; n++)
+        if (rx_buffer[(rx_queue.first + n) % RX_QUEUE_SIZE] == KEY_CTRL_C) return 1;
+    return 0;
+}
+
 void uart_drop_stuck_input(void) {
     static unsigned int last_reads;
     unsigned long flags = spin_lock_irqsave(&rx_lock);

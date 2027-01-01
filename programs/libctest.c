@@ -343,6 +343,13 @@ static void test_programs(void) {
     CHECK(posix_spawnp(&id, "spin", NULL, NULL, (char *[]){ "spin", NULL }, environ) == 0);
     CHECK(waitpid(id, &status, WNOHANG) == 0);
     CHECK(kill(id, SIGTERM) == 0 && waitpid(id, &status, 0) == id && WIFSIGNALED(status));
+    setenv("LIBCTEST", "with  two spaces", 1);
+    CHECK(system("echo $? > /dev/null; libctest environment") == 0);
+    unsetenv("LIBCTEST");
+    CHECK(system("libctest environment") != 0);
+    CHECK(posix_spawn(&id, "/bin/libctest", NULL, NULL, (char *[]){ "libctest", "environment", NULL },
+        (char *[]){ "LIBCTEST=with  two spaces", NULL }) == 0);
+    CHECK(waitpid(id, &status, 0) == id && status == 0);
     CHECK(posix_spawn(&id, "/bin/nope", NULL, NULL, (char *[]){ "nope", NULL }, environ) == ENOENT);
     CHECK(posix_spawn(&id, "/bin/fault", NULL, NULL, (char *[]){ "fault", NULL }, environ) == 0);
     CHECK(waitpid(id, &status, 0) == id && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
@@ -466,9 +473,26 @@ static void test_ctrl_c(void) {
     fflush(stdout);
     unsigned int left = sleep(5);
     printf("\n%u seconds were left, and the handler ran %d times\n", left, signals / SIGINT);
+
+    // Without any calls. The registers for both kinds of numbers must survive the handler.
+    signals = 0;
+    printf("Calculating until you press Ctrl+C: ");
+    fflush(stdout);
+    double x = 0;
+    unsigned long n = 0, wrong = 0;
+    while (signals < 3 * SIGINT && n < 20000000000UL) {
+        n++;
+        x += 0.5;
+        if (x != n * 0.5) wrong++;
+    }
+    printf("\nAfter 3 times, %lu of the results were wrong\n", wrong);
 }
 
 int main(int argc, char *argv[]) {
+    if (argc > 1 && strcmp(argv[1], "environment") == 0) {      // For test_programs()
+        const char *value = getenv("LIBCTEST");
+        return !(value && strcmp(value, "with  two spaces") == 0);
+    }
     if (argc > 1 && strcmp(argv[1], "keys") == 0) {
         show_keys();
         return 0;

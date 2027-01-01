@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -118,7 +119,7 @@ static long do_close(int fd)
 	return 0;
 }
 
-static long copy_fd(int fd, int to, int exact)
+static long copy_fd(int fd, int to, int exact, int keep)
 {
 	if (!is_open(fd)) return -EBADF;
 	if (to < 0 || to >= FDS) return exact ? -EBADF : -EINVAL;
@@ -129,6 +130,7 @@ static long copy_fd(int fd, int to, int exact)
 	if (result < 0) return result;
 	new_fd(result);
 	flags[result].nonblock = nonblock;
+	flags[result].keep = keep;
 	return result;
 }
 
@@ -151,7 +153,7 @@ static long do_fcntl(int fd, int command, long value)
 	if (!is_open(fd)) return -EBADF;
 	switch (command) {
 	case F_DUPFD:
-	case F_DUPFD_CLOEXEC: return copy_fd(fd, value, 0);
+	case F_DUPFD_CLOEXEC: return copy_fd(fd, value, 0, command == F_DUPFD);
 	case F_GETFD: return flags[fd].keep ? 0 : FD_CLOEXEC;
 	case F_SETFD: flags[fd].keep = !(value & FD_CLOEXEC); return 0;
 	case F_GETFL: return status_flags(fd);
@@ -166,6 +168,17 @@ static long do_fcntl(int fd, int command, long value)
 	case F_GETLK: ((struct flock *)value)->l_type = F_UNLCK; return 0;
 	}
 	return -EINVAL;
+}
+
+static long do_ioctl(int fd, int request, void *argument)
+{
+	if (!is_open(fd)) return -EBADF;
+	switch (request) {
+	case FIONBIO: flags[fd].nonblock = *(int *)argument != 0; return 0;
+	case FIOCLEX:
+	case FIONCLEX: flags[fd].keep = request == FIONCLEX; return 0;
+	}
+	return __rpi4os_ioctl(fd, request, argument);	// The rest is for terminals
 }
 
 // ---- Paths ----
@@ -201,6 +214,8 @@ static long do_open(int folder, const char *user_path, int f)
 {
 	WITH_PATH(path, folder, user_path);
 	int mode = f & O_ACCMODE;
+	// "name/" can only be a folder, and this makes files
+	if (f & O_CREAT && *user_path && user_path[strlen(user_path) - 1] == '/') return -EISDIR;
 	if ((f & O_PATH) == O_PATH) mode = O_RDONLY;
 	int want = mode == O_RDONLY ? OPEN_READ : mode == O_WRONLY ? OPEN_WRITE : OPEN_READ | OPEN_WRITE;
 	if (f & O_DIRECTORY) {
@@ -677,7 +692,21 @@ static long do_limit(int resource, const struct rlimit *new, struct rlimit *old)
 
 // ---- Other programs ----
 
-long __rpi4os_spawn(const char *user_path, char *const argv[], const int user_fds[3])
+// What the next program that we start gets as its environment
+static long set_environment(char *const envp[])
+{
+	char text[ENVIRONMENT_MAX];
+	size_t used = 0;
+	for (; envp && *envp; envp++) {
+		size_t size = strlen(*envp) + 1;
+		if (size > sizeof text - used) return -E2BIG;
+		memcpy(text + used, *envp, size);
+		used += size;
+	}
+	return ok(os(SYS_SETENV, text, used, 0));
+}
+
+long __rpi4os_spawn(const char *user_path, char *const argv[], char *const envp[], const int user_fds[3])
 {
 	WITH_PATH(path, AT_FDCWD, user_path);
 	int fds[3];
@@ -685,6 +714,8 @@ long __rpi4os_spawn(const char *user_path, char *const argv[], const int user_fd
 		fds[i] = user_fds[i];
 		if (!is_open(fds[i])) return -EBADF;
 	}
+	long error = set_environment(envp);
+	if (error) return error;
 	// The program gets the keyboard if its input is the keyboard. Then Ctrl+C stops it, and
 	// us too, unless we ignore or handle that. The shell works the same way.
 	int options = SPAWN_FILES;
@@ -774,9 +805,9 @@ static _Noreturn void do_exit(int code)
 }
 
 // The closest thing here to what execve() does: run the program, and end when it does
-static long do_exec(const char *path, char *const argv[])
+static long do_exec(const char *path, char *const argv[], char *const envp[])
 {
-	long id = __rpi4os_spawn(path, argv, (const int[3]){ 0, 1, 2 });
+	long id = __rpi4os_spawn(path, argv, envp, (const int[3]){ 0, 1, 2 });
 	if (id < 0) return id;
 	process_end_t end;
 	os(SYS_WAIT, id, &end, 0);
@@ -857,7 +888,7 @@ static long do_pipe(int *fds, int f)
 
 // ---- All of them ----
 
-long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)
+static long do_call(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
 	// Files
@@ -881,16 +912,18 @@ long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_ftruncate:  return do_resize(a, b);
 	case SYS_fallocate:  return do_allocate(a, b, c, d);
 	case SYS_getdents64: return do_getdents(a, (void *)b, c);
-	case SYS_dup:        return copy_fd(a, 0, 0);
-	case SYS_dup3:       return a == b ? -EINVAL : copy_fd(a, b, 1);
+	case SYS_dup:        return copy_fd(a, 0, 0, 1);
+	case SYS_dup3:       return a == b ? -EINVAL : copy_fd(a, b, 1, !(c & O_CLOEXEC));
 	case SYS_fcntl:      return do_fcntl(a, b, c);
 	case SYS_pipe2:      return do_pipe((void *)a, b);
-	case SYS_ioctl:      return is_open(a) ? __rpi4os_ioctl(a, b, (void *)c) : -EBADF;
+	case SYS_ioctl:      return do_ioctl(a, b, (void *)c);
 	case SYS_ppoll:      return do_poll((void *)a, b, (void *)c, (void *)d);
 	case SYS_pselect6:   return do_select(a, (void *)b, (void *)c, (void *)d, (void *)e, (void *)f);
-	case SYS_sync:
 	case SYS_fsync:
-	case SYS_fdatasync:  return do_sync();
+	case SYS_fdatasync:
+		if (!is_open(a)) return -EBADF;
+		// fall through
+	case SYS_sync:       return do_sync();
 	case SYS_flock:
 	case SYS_fadvise64:  return is_open(a) ? 0 : -EBADF;
 	case SYS_mkdirat: {
@@ -1002,7 +1035,7 @@ long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_setpgid:    return 0;
 	case SYS_getppid:    return parent_id();
 	case SYS_wait4:      return do_wait(a, (void *)b, c, (void *)d);
-	case SYS_execve:     return do_exec((void *)a, (void *)b);
+	case SYS_execve:     return do_exec((void *)a, (void *)b, (void *)c);
 	case SYS_sched_yield: return os(SYS_YIELD, 0, 0, 0);
 	case SYS_futex:      return do_futex((void *)a, b, c, (void *)d);
 
@@ -1028,4 +1061,12 @@ long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_socketpair: return -EAFNOSUPPORT;
 	}
 	return -ENOSYS;
+}
+
+long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)
+{
+	__rpi4os_busy++;
+	long result = do_call(n, a, b, c, d, e, f);
+	__rpi4os_busy--;
+	return result;
 }

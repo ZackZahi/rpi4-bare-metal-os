@@ -2,8 +2,8 @@
 //
 // A program can send them to itself, with raise() or abort(). And Ctrl+C is SIGINT. If the
 // program doesn't handle that, the kernel ends it. If it does, then Ctrl+C is a key like any
-// other, and the library looks for it in every call that reads, writes, sleeps or waits. So a
-// program that only calculates gets it late.
+// other, and the library looks for it in every call that reads, writes, sleeps or waits. While the
+// program calculates, the kernel interrupts it and calls __rpi4os_on_ctrl_c().
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -40,6 +40,9 @@ static void deliver(int signal)
 	if (!(action.flags & SA_NODEFER)) blocked |= BIT(signal);
 	if (action.flags & SA_RESETHAND) actions[signal].handler = SIG_DFL;
 	if (!(action.flags & SA_RESTART)) restart = 0;
+	// The handler can calculate for long too, or leave with longjmp()
+	int busy = __rpi4os_busy;
+	__rpi4os_busy = 0;
 	if (action.flags & SA_SIGINFO) {
 		siginfo_t info = { .si_signo = signal };
 		ucontext_t context = { 0 };
@@ -47,6 +50,7 @@ static void deliver(int signal)
 	} else {
 		action.handler(signal);
 	}
+	__rpi4os_busy = busy;
 	__rpi4os_set_mask(old);
 }
 
@@ -83,10 +87,29 @@ int __rpi4os_interrupted(void)
 	return !restart;
 }
 
+volatile int __rpi4os_busy;
+
+// The kernel calls __rpi4os_on_ctrl_c in aarch64/on_ctrl_c.s, and that calls this, at any moment
+hidden void __rpi4os_notice_ctrl_c(void)
+{
+	// If the library is busy, it looks for Ctrl+C itself, or the kernel calls this again soon
+	if (__rpi4os_busy) return;
+	int old = errno;
+	__rpi4os_interrupted();
+	errno = old;
+}
+
+hidden void __rpi4os_on_ctrl_c(void);
+
 void __rpi4os_update_catch(void)
 {
-	static int told;
+	static int told, told_function;
+	int function = __rpi4os_catches() && !__rpi4os_raw_keys() && !(blocked & BIT(SIGINT));
 	int now = __rpi4os_catches() || __rpi4os_raw_keys();
+	if (function != told_function) {
+		told_function = function;
+		os(SYS_ONCTRLC, function ? __rpi4os_on_ctrl_c : 0, 0, 0);
+	}
 	if (now == told) return;
 	told = now;
 	os(SYS_CATCH, now, 0, 0);

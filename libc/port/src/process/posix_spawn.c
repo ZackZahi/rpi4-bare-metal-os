@@ -63,7 +63,7 @@ static int apply(struct plan *plan, const struct fdop *op)
 }
 
 // For posix_spawnp(): look for the program in the folders of PATH
-static long search(const char *name, char *const argv[], const int fds[3])
+static long search(const char *name, char *const argv[], char *const envp[], const int fds[3])
 {
 	const char *path = getenv("PATH");
 	size_t length = strlen(name);
@@ -76,7 +76,7 @@ static long search(const char *name, char *const argv[], const int fds[3])
 			memcpy(file, path, n);
 			file[n] = '/';
 			memcpy(file + n + !!n, name, length + 1);
-			result = __rpi4os_spawn(file, argv, fds);
+			result = __rpi4os_spawn(file, argv, envp, fds);
 			if (result != -ENOENT && result != -ENOTDIR) return result;
 		}
 		if (!path[n]) return result;
@@ -109,9 +109,9 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 	}
 	if (result >= 0) {
 		if (attr && attr->__fn && !strchr(path, '/'))
-			result = search(path, argv, plan.fds);
+			result = search(path, argv, envp, plan.fds);
 		else
-			result = __rpi4os_spawn(path, argv, plan.fds);
+			result = __rpi4os_spawn(path, argv, envp, plan.fds);
 	}
 	if (moved) __syscall(SYS_chdir, folder);
 	for (int i = 0; i < 3; i++)

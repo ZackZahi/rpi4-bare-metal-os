@@ -15,10 +15,28 @@ unsigned long __rpi4os_stack_size(void)
 	return 65536;
 }
 
+static char *environment;	// The texts, one after the other
+static long environment_size;
+
+// Get what the program that started us wants us to have, or what its parent wanted, and so on.
+// Returns how many strings it is.
+hidden long __rpi4os_environment(void)
+{
+	long size = rpi4os_call(SYS_GETENV, 0, 0, 0, 0), count = 0;
+	environment_size = size;
+	if (size <= 0) return 0;
+	long address = rpi4os_call(SYS_MAP, size + 1, 0, 0, 0);
+	if (address < 0) return environment_size = 0;
+	environment = (char *)address;
+	rpi4os_call(SYS_GETENV, address, size, 0, 0);
+	for (long i = 0; i < size; i++) count += !environment[i];
+	return count;
+}
+
 // block: argc, the arguments, a 0, the environment, a 0, and pairs of a number and a value
 hidden void __rpi4os_start(unsigned long *block, long argc, char **argv)
 {
-	// A program can't give its environment to one that it starts. So they all have this.
+	// The shell has no environment, so this is for what it starts
 	static char *const defaults[] = { "PATH=/bin", "TERM=xterm-256color", "TMPDIR=/tmp", 0 };
 	static char on_card[] = "HOME=/sd", in_ram[] = "HOME=/";
 	static unsigned long random[2];
@@ -33,8 +51,12 @@ hidden void __rpi4os_start(unsigned long *block, long argc, char **argv)
 	*block++ = argc;
 	for (long i = 0; i < argc; i++) *block++ = (unsigned long)argv[i];
 	*block++ = 0;
-	*block++ = (unsigned long)(card ? on_card : in_ram);
-	for (int i = 0; defaults[i]; i++) *block++ = (unsigned long)defaults[i];
+	if (environment_size < 0) {
+		*block++ = (unsigned long)(card ? on_card : in_ram);
+		for (int i = 0; defaults[i]; i++) *block++ = (unsigned long)defaults[i];
+	}
+	for (long i = 0; i < environment_size; i++)
+		if (i == 0 || !environment[i - 1]) *block++ = (unsigned long)&environment[i];
 	*block++ = 0;
 	const unsigned long aux[] = {
 		AT_PHDR, (unsigned long)&__ehdr_start + __ehdr_start.e_phoff,

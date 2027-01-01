@@ -91,6 +91,21 @@
                         //   page of text, which ESC [ ? 1049 h shows, because the terminal on the
                         //   serial port is smaller than the screen. 0, 0 = all of it. Only in the
                         //   foreground. If that page shows now, a new size clears it. Returns 0.
+#define SYS_ONCTRLC 41  // on_ctrl_c(function): for a process that used catch_ctrl_c(). While a
+                        //   Ctrl+C waits that it hasn't read, this interrupts what it calculates
+                        //   and calls function(), up to 10 times per second. So it also
+                        //   notices Ctrl+C in a loop that makes no system calls. 0 turns that
+                        //   off. Returns 0. The function can use the process's stack below the
+                        //   stack pointer, has to keep the floating point registers as they are,
+                        //   and must end with SYS_RESUME. It isn't interrupted itself.
+#define SYS_RESUME  42  // resume(): go on where that interrupted the process, with all
+                        //   registers as they were. ERR_ARGUMENT if it didn't.
+#define SYS_SETENV  43  // set_environment(text, size): up to ENVIRONMENT_MAX bytes that the programs
+                        //   that this process starts from now on get, and those that they start,
+                        //   and so on. The kernel doesn't care what it is. The C library puts
+                        //   NAME=VALUE there, each with a 0 at the end. Returns 0.
+#define SYS_GETENV  44  // get_environment(buf, size): copies that to buf. Returns how long it is, even
+                        //   if that is more than size. ERR_NOT_FOUND if nobody has set it.
 
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
@@ -201,6 +216,8 @@ typedef struct {
 #define END_CTRL_C  3       // Or Ctrl+\ (see KEY_CTRL_C)
 
 #define DIR_NAME_MAX 256    // With the 0 at the end. FAT32 doesn't allow longer ones either.
+#define ENVIRONMENT_MAX 32768
+
 #define DIR_PATH_MAX 512    // Room for the longest path that a call takes or returns
 
 // What is in a folder, from list_dir() and read_folder()

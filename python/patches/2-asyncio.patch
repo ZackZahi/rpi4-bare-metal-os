@@ -1,0 +1,106 @@
+asyncio: wake up the event loop with a pipe instead of a pair of sockets, and look for programs that
+have ended without threads.
+
+--- a/Lib/asyncio/selector_events.py
++++ b/Lib/asyncio/selector_events.py
+@@ -13,6 +13,7 @@
+ import os
+ import selectors
+ import socket
++import sys
+ import warnings
+ import weakref
+ try:
+@@ -50,6 +51,33 @@
+         return bool(key.events & event)
+ 
+ 
++class _PipeEnd:
++    """One end of a pipe, with what the event loop needs of a socket.
++
++    For a system without sockets, where the loop wakes itself up with a pipe.
++    """
++
++    def __init__(self, fd):
++        self._fd = fd
++
++    def fileno(self):
++        return self._fd
++
++    def setblocking(self, flag):
++        os.set_blocking(self._fd, flag)
++
++    def recv(self, size):
++        return os.read(self._fd, size)
++
++    def send(self, data):
++        return os.write(self._fd, data)
++
++    def close(self):
++        if self._fd != -1:
++            os.close(self._fd)
++            self._fd = -1
++
++
+ class BaseSelectorEventLoop(base_events.BaseEventLoop):
+     """Selector event loop.
+ 
+@@ -118,7 +146,10 @@
+ 
+     def _make_self_pipe(self):
+         # A self-socket, really. :-)
+-        self._ssock, self._csock = socket.socketpair()
++        if sys.platform == 'rpi4os':
++            self._ssock, self._csock = map(_PipeEnd, os.pipe())
++        else:
++            self._ssock, self._csock = socket.socketpair()
+         self._ssock.setblocking(False)
+         self._csock.setblocking(False)
+         self._internal_fds += 1
+--- a/Lib/asyncio/unix_events.py
++++ b/Lib/asyncio/unix_events.py
+@@ -62,7 +62,9 @@
+         super().__init__(selector)
+         self._signal_handlers = {}
+         self._unix_server_sockets = {}
+-        if can_use_pidfd():
++        if sys.platform == 'rpi4os':
++            self._watcher = _PollingChildWatcher()
++        elif can_use_pidfd():
+             self._watcher = _PidfdChildWatcher()
+         else:
+             self._watcher = _ThreadedChildWatcher()
+@@ -904,6 +906,33 @@
+             os.close(pidfd)
+         callback(pid, returncode, *args)
+ 
++class _PollingChildWatcher:
++    """Child watcher for a system without threads and pidfds.
++
++    The event loop looks every now and then if the process has finished.
++    """
++
++    def add_child_handler(self, pid, callback, *args):
++        self._look(events.get_running_loop(), pid, 0.001, callback, args)
++
++    def _look(self, loop, pid, delay, callback, args):
++        try:
++            done, status = os.waitpid(pid, os.WNOHANG)
++        except ChildProcessError:
++            # The child process is already reaped
++            # (may happen if waitpid() is called elsewhere).
++            loop.call_soon(callback, pid, 255, *args)
++            logger.warning(
++                "Unknown child process pid %d, will report returncode 255",
++                pid)
++            return
++        if done:
++            loop.call_soon(callback, pid, waitstatus_to_exitcode(status), *args)
++        else:
++            loop.call_later(delay, self._look, loop, pid, min(delay * 2, 0.05),
++                            callback, args)
++
++
+ class _ThreadedChildWatcher:
+     """Threaded child watcher implementation.
+ 

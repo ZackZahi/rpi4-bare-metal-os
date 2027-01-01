@@ -108,9 +108,12 @@ typedef struct fs_files {
     // FD_ERRORS) that means the serial port.
     fs_file_t *file[FS_MAX_FDS];
     fs_node_t *cwd;             // Its current directory
+    char *environment;          // For the set_environment system call, or 0
+    unsigned long environment_size;
 } fs_files_t;
 
-// For a new process, which starts in the current directory of the caller.
+// For a new process, which starts in the current directory of the caller, and gets a
+// copy of its environment.
 // fds: which of the caller's files the new process gets as its first three. If it is
 // 0, those are the caller's own first three. Returns 0 if out of memory. A caller
 // that can be killed must hold a mutex.
