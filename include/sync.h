@@ -58,6 +58,7 @@ int msgq_try_receive(msgq_t *q, void *msg);     // Returns 1 if received, 0 if e
 
 // For interrupt handlers. They never wait, and must be called with IRQs off.
 int msgq_send_from_irq(msgq_t *q, const void *msg);  // Returns 1 if sent, 0 if full
+int msgq_send_locked(msgq_t *q, const void *msg);    // The same, if the caller has scheduler_lock
 int msgq_is_full(msgq_t *q);
 void msgq_clear(msgq_t *q);     // Throw away all messages. No task may be sending.
 

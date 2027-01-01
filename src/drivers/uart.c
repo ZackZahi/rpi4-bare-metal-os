@@ -173,7 +173,8 @@ void uart_put_dec(unsigned long value) {
 // Ctrl+C doesn't go in the queue while a program has the keyboard. The
 // handler kills the program itself, which also works if that never reads. Only a
 // program that asked for it, like the shell, gets Ctrl+C as a key. Ctrl+\ kills
-// that one too.
+// that one too. If that shell starts a program before it has read the key, the
+// Ctrl+C was meant for the program: see uart_take_ctrl_c().
 
 #define RX_QUEUE_SIZE   256
 #define CTRL_BACKSLASH  0x1C
@@ -208,10 +209,10 @@ void uart_handle_irq(void) {
             *UART0_IMSC = UART_RX_INTS;
         }
         unsigned char c = *UART0_DR & 0xFF;
-        if ((c == KEY_CTRL_C || c == CTRL_BACKSLASH) &&
-            foreground_kill(c == CTRL_BACKSLASH, &rx_queue))
-            continue;
-        msgq_send_from_irq(&rx_queue, &c);
+        if (c == KEY_CTRL_C || c == CTRL_BACKSLASH)
+            foreground_ctrl_c(c, c == CTRL_BACKSLASH, &rx_queue);
+        else
+            msgq_send_from_irq(&rx_queue, &c);
     }
     spin_unlock(&rx_lock);
 }
@@ -234,6 +235,17 @@ int uart_getc_nonblock(void) {
     rx_reads++;
     *UART0_IMSC = UART_RX_INTS;
     return c;
+}
+
+int uart_take_ctrl_c(void) {
+    for (unsigned int n = rx_queue.count; n > 0; n--) {
+        if (rx_buffer[(rx_queue.first + n - 1) % RX_QUEUE_SIZE] != KEY_CTRL_C) continue;
+        rx_queue.first = (rx_queue.first + n) % RX_QUEUE_SIZE;
+        rx_queue.count -= n;
+        *UART0_IMSC = UART_RX_INTS;     // There is room now
+        return 1;
+    }
+    return 0;
 }
 
 void uart_drop_stuck_input(void) {

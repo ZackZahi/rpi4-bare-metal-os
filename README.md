@@ -364,7 +364,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
-* **Ctrl+C** — while a program has the keyboard, the interrupt handler kills it directly, so it works even if the program never reads a key
+* **Ctrl+C** — while a program has the keyboard, the interrupt handler kills it directly, so it works even if the program never reads a key. If you press it just after Enter, before the shell has started the program, the program is stopped as soon as it is created
 * **Serial input** — a key press raises an interrupt (GIC 153). The handler puts the key in a 256-byte message queue, which wakes the program that waits for one. Until then it is asleep and uses no CPU. Any core can take the interrupt, so keys still work if one core is busy printing or has crashed
 * **Rule** — never sleep, read a key, lock a mutex or use a message queue while holding a spinlock, including `uart_lock()`. The kernel prints a `BUG` message if a task does
 

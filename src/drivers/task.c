@@ -39,6 +39,7 @@
 //     the lender gets it back when the last one has ended.
 //   - Ctrl+C stops the foreground job, and those that lent it the keyboard.
 //     A process can choose to survive that, or to get Ctrl+C as a key instead.
+//     A program that is started just after Ctrl+C was pressed is stopped too.
 //   - A process has a list of the programs it started (children), where bury()
 //     writes how they ended. So wait() works even if their slots are reused.
 //   - scheduler_lock protects everything here. task->cpu says which core is
@@ -333,6 +334,23 @@ static int fail(int code, const char *text, const char **error) {
     return code;
 }
 
+// Has Ctrl+C stopped a program that this process connected with the one that it starts now?
+static int job_was_stopped(const task_t *self) {
+    for (int i = 0; i < MAX_CHILDREN; i++)
+        if (self->children[i].id != 0 && self->children[i].ended &&
+            self->children[i].end.reason == END_CTRL_C)
+            return 1;
+    // Or it is about to end
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (task_pool[i].lender == self->id && task_pool[i].end.reason == END_CTRL_C &&
+            (task_pool[i].state != TASK_DEAD || task_pool[i].cpu >= 0))
+            return 1;
+    return 0;
+}
+
+static int kill_locked(task_t *task, int reason, remains_t *remains);
+static void free_remains(remains_t *r);
+
 // entry_point: for a task in kernel mode. A process has the other arguments
 // instead. Returns the task's ID, or ERR_... and why in *error.
 static int create_task(const char *name, void (*entry_point)(void),
@@ -395,8 +413,13 @@ static int create_task(const char *name, void (*entry_point)(void),
     }
 
     // Before it can run, or its first read could come too early
+    int stop = 0;
     task_t *borrower = (spawn_flags & SPAWN_JOIN) ? find_borrower(self) : 0;
     if (borrower || ((spawn_flags & SPAWN_KEYBOARD) && keyboard.owner == self->job)) {
+        // The user can press Ctrl+C before the program has the keyboard. If we catch it,
+        // it is a key that we haven't read, or it stopped only the first ones of a job.
+        stop = child && (((spawn_flags & SPAWN_JOIN) && job_was_stopped(self)) ||
+                         (!borrower && uart_take_ctrl_c()));
         if (borrower) task->job = borrower->job;
         else          keyboard.owner = id;
         task->lender = self->id;
@@ -406,9 +429,12 @@ static int create_task(const char *name, void (*entry_point)(void),
     }
 
     init_task_trapframe(task, entry_point, user);
-    sched_wake(task);
+    remains_t remains = { 0, 0 };
+    if (stop) kill_locked(task, END_CTRL_C, &remains);  // wait() will tell
+    else      sched_wake(task);
 
     spin_unlock_irqrestore(&scheduler_lock, flags);
+    free_remains(&remains);
     return id;
 }
 
@@ -954,7 +980,7 @@ void process_catch_ctrl_c(int on) {
 //
 // One of them may be what this interrupt interrupted. Then schedule_irq(), at
 // the end of the interrupt, leaves it.
-int foreground_kill(int always, msgq_t *typed) {
+void foreground_ctrl_c(unsigned char key, int always, msgq_t *typed) {
     remains_t remains[MAX_TASKS];
     int count = 0;
 
@@ -967,8 +993,10 @@ int foreground_kill(int always, msgq_t *typed) {
         if (task_pool[i].job == job && task_pool[i].state != TASK_DEAD)
             catches |= task_pool[i].catches_ctrl_c;
     if (job == 0 || (catches && !always)) {
+        // Also with the lock. If the shell starts a program right now, that finds the key.
+        msgq_send_locked(typed, &key);
         spin_unlock(&scheduler_lock);
-        return 0;
+        return;
     }
     typed->count = 0;       // That was for the program, not for who comes next
     while (1) {
@@ -992,5 +1020,4 @@ int foreground_kill(int always, msgq_t *typed) {
 
     for (int i = 0; i < count; i++)
         free_remains(&remains[i]);
-    return 1;
 }

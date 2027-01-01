@@ -105,7 +105,7 @@ void msgq_init(msgq_t *q, void *buffer, unsigned int msg_size, unsigned int capa
 }
 
 // Send without waiting. Returns 0 if the queue is full.
-static int send_locked(msgq_t *q, const void *msg) {
+int msgq_send_locked(msgq_t *q, const void *msg) {
     // If someone is waiting, the queue is empty: give it to them directly
     task_t *receiver = sched_dequeue(&q->receivers);
     if (receiver) {
@@ -142,7 +142,7 @@ static int receive_locked(msgq_t *q, void *msg) {
 void msgq_send(msgq_t *q, const void *msg) {
     vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_send");
-    if (send_locked(q, msg)) {
+    if (msgq_send_locked(q, msg)) {
         spin_unlock(&scheduler_lock);
     } else {
         // When this returns, a receiver has taken our message
@@ -168,7 +168,7 @@ void msgq_receive(msgq_t *q, void *msg) {
 int msgq_try_send(msgq_t *q, const void *msg) {
     vm_touch(msg, q->msg_size);
     unsigned long flags = sched_lock("msgq_try_send");
-    int ok = send_locked(q, msg);
+    int ok = msgq_send_locked(q, msg);
     spin_unlock_irqrestore(&scheduler_lock, flags);
     return ok;
 }
@@ -186,7 +186,7 @@ int msgq_try_receive(msgq_t *q, void *msg) {
 // wakes runs once the handler is done, or right away on an idle core.
 int msgq_send_from_irq(msgq_t *q, const void *msg) {
     spin_lock(&scheduler_lock);
-    int ok = send_locked(q, msg);
+    int ok = msgq_send_locked(q, msg);
     spin_unlock(&scheduler_lock);
     return ok;
 }

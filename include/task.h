@@ -109,12 +109,12 @@ int task_is_foreground(void);           // Does the current process have the key
 // For the catch_ctrl_c system call: does the current process get Ctrl+C as a key?
 void process_catch_ctrl_c(int on);
 
-// For the UART's interrupt handler, when Ctrl+C or Ctrl+\ arrives. Stops the
-// programs that have the keyboard and empties the queue of typed keys. Returns 0 if
-// it did nothing, because that key is for whoever has the keyboard: the kernel,
-// or a process that catches Ctrl+C.
+// For the UART's interrupt handler, when Ctrl+C or Ctrl+\ arrives (key). Stops the
+// programs that have the keyboard and empties the queue of typed keys. But if the key is
+// for whoever has the keyboard, it goes in that queue. That is the kernel, or a process
+// that catches Ctrl+C.
 // always: also stop a process that catches Ctrl+C
-int foreground_kill(int always, struct msgq *typed);
+void foreground_ctrl_c(unsigned char key, int always, struct msgq *typed);
 
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
