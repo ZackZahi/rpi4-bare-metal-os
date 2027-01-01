@@ -15,6 +15,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Memory on demand** — programs have `malloc()`, `calloc()`, `realloc()` and `free()`, up to all the RAM there is
 * ✅ **Floating point for programs** — `float`, `double` and SIMD, `printf("%.2f")`, and functions such as `sin()` and `log()`
 * ✅ **C library** — [musl](https://musl.libc.org), so that existing C programs such as Lua can be built for this OS
+* ✅ **vim** — the real [editor](https://www.vim.org), version 9.2, with syntax colors, its help, and filters, on the serial port and on HDMI
 * ✅ **ELF loader** — runs normal ELF programs from the filesystem, and refuses broken ones
 * ✅ **Physical memory allocator** — all the RAM of the board (1 to 8GB), one bit per 4KB page, kmalloc/kfree (256KB heap)
 * ✅ **In-memory filesystem** — tree-structured ramfs with directories and files
@@ -40,6 +41,8 @@ brew install qemu
 `make run` also uses `python3`, once, to make an SD card for QEMU. macOS has it if you have `make`.
 
 The first `make` downloads the C library (1MB) from musl.libc.org with `curl`, checks that it is the right file, and builds it. That takes less than a minute, and `make clean` keeps the result. `make C_LIBRARY=no` leaves it out, with the programs that need it.
+
+It also downloads vim (20MB) from github.com, and builds that in a minute or two. Use `make -j8` to have your computer do 8 files at a time. `make VIM=no` leaves it out. It uses `python3` too.
 
 ## Project Structure
 
@@ -121,8 +124,14 @@ rpi4-bare-metal-os/
 ├── libc/
 │   ├── libc.mk             - Gets and builds musl, in libc/build/
 │   ├── port/               - What musl needs for this OS. These files go over musl's own
-│   ├── patches/            - Corrections from musl's authors since the release
+│   ├── patches/            - Corrections from musl's authors since the release, and a faster malloc()
 │   └── program.ld          - Linker script for programs with the C library
+├── vim/
+│   ├── vim.mk              - Gets and builds vim, in vim/build/
+│   ├── port/, patches/     - What vim needs for this OS
+│   ├── vimrc               - Settings for everyone
+│   ├── runtime.txt         - Which of vim's own files to include, such as languages
+│   └── copy_runtime.py     - Copies those
 ├── tools/rpi4os-cc         - GCC for programs with the C library
 ├── tools/make_sdcard.py    - Makes an empty SD card for QEMU
 ├── sdcard.img              - That card, with your files (not in git)
@@ -154,7 +163,7 @@ This launches QEMU with 4 cores (`-smp 4`). You should see:
 ========================================
 
 Initializing memory...
-  1966 MB to use
+  1950 MB to use
 Initializing MMU...
   MMU enabled! Identity-mapped with caches on.
 Initializing filesystem...
@@ -165,7 +174,7 @@ Waking secondary cores...
   4/4 cores online
 Enabling IRQs...
 Unpacking programs.tar...
-  37 files
+  413 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
 Looking for a USB keyboard...
@@ -187,7 +196,7 @@ On a Pi 4, connect the display to the HDMI port next to the USB-C port. The OS u
 
 To see a program draw, try `mandel` (the Mandelbrot set: move with the arrow keys, zoom with `+` and `-`, stop with `q`) or `bounce`. When it ends, the text is back.
 
-Text can have colors, with the usual escape sequences: `printf("\033[31mred\033[0m")`. Only ASCII characters can be shown. Others, like é, appear as a box.
+Text can have colors, with the usual escape sequences: `printf("\033[31mred\033[0m")`, or one of 256 with `\033[38;5;208m`. The screen understands most of what programs for xterm use, such as scrolling a part of it. Only ASCII characters can be shown. Others, like é, appear as a box.
 
 ## USB Keyboard
 
@@ -196,7 +205,7 @@ Text can have colors, with the usual escape sequences: `printf("\033[31mred\033[
 * **On a Pi 4, the driver is for the USB-C port only**, and it hasn't been tried on a real board yet. That port is also the power connector, so you need a USB-C to USB-A adapter for the keyboard, and have to power the board through the 5V and GND pins of the GPIO header. The four big USB ports have another controller, behind PCI Express, that the OS has no driver for yet. QEMU doesn't have that one
 * **Layout** — US. The OS only knows which key you press, not what is printed on it. For another layout, change the two tables in `keyboard.c`
 * **Which keyboards** — all that know the "boot protocol", which is what a PC's BIOS uses. That is nearly every keyboard. Up to 7 keyboards and hubs together
-* **Alt and F1 to F12** do nothing
+* **F1 to F12, and Alt** send what they do in xterm, which vim understands
 
 To see what is connected, type `exit` and then `usb`.
 
@@ -224,6 +233,18 @@ Now `/sd/hello` runs that program.
 * **Sudden power loss** — what a program wrote is on the card when it has ended or closed the file, or else after about a second. Files from before that are safe. What was being written can be cut off, and then some space can stay in use until a computer repairs the card
 * **Format** — FAT32 in a normal (MBR) partition. Dates are in UTC (see [The Clock](#the-clock))
 
+## vim
+
+`vim FILE` starts it. `Esc`, then `:wq` and Enter saves and quits, and `:q!` quits without saving. If you don't know vim, type `:Tutor`. `:help` has everything.
+
+* **Your settings** go in `/sd/.vimrc`. That turns off the ones for beginners, such as colors. To keep them, make this its first line: `source $VIMRUNTIME/defaults.vim`
+* **Size** — the serial port and the screen on HDMI show the same text, so vim uses what fits on both. With a terminal of 80 x 24 characters, it only uses that part of the screen. It asks the terminal for its size when it starts. If you make the window bigger later, type `:mode`. To use all of the screen, the terminal needs 160 x 45
+* **Other programs** — `:!ls`, `:r !date` and filters such as `:%!sort` work. `Ctrl+Z` opens a shell, and `exit` there goes back to vim
+* **In QEMU** — `Ctrl+A`, which adds 1 to a number, must be pressed twice in the terminal, because QEMU keeps the first one
+* **Ctrl+\\** stops vim right away, like any program. After that, `vim -r FILE` gets back what you hadn't saved
+* **Languages** — C, assembly, Python, shell, Make, Markdown and about 50 others have colors. To add one, see `vim/runtime.txt`
+* **Not there** — `:terminal` and jobs in the background, because there is no `fork()`. Plugins that use those don't work. There are no Python or Lua scripts either, only vim's own language
+
 ## Shell Commands
 
 The shell is a program itself, `/bin/sh`. The prompt shows the current folder (`rpi4:/path>`). Any other program runs when you type its name: `NAME` is the file `/bin/NAME`, and a name with a `/`, such as `./hello`, is the path of a file.
@@ -235,12 +256,15 @@ The shell is a program itself, `/bin/sh`. The prompt shows the current folder (`
 | `ps \| grep spin` | The second program reads what the first one prints. Up to 8 commands |
 | `ls > list.txt` | Print to a file instead of the screen. `>>` adds to the end of it |
 | `ls nowhere 2> errors.txt` | The same for error messages |
+| `ls nowhere > all.txt 2>&1` | Error messages go where the output goes |
+| `(date ; ls) > list.txt` | Several commands as if they were one. Another shell runs them, so `cd` in there changes nothing outside |
 | `wc < list.txt` | Read a file instead of the keyboard |
 | `burn &` | Don't wait for the program. It can't read the keyboard then |
 | `mkdir docs ; ls` | One after the other |
 | `grep x a.txt && echo yes \|\| echo no` | `&&` goes on if the command went well, `\|\|` if it didn't |
 | `rm docs/*.txt` | All names that match. `*` is any text, `?` is one character |
 | `echo "two  words" '$?'` | Quotes keep words together. In double quotes, `$` still works |
+| `echo \* it\'s` | `\` is a quote for one character |
 | `echo $?` | How the last command ended. 0 is good |
 
 ### Scripts
@@ -282,6 +306,7 @@ There are no variables, `if` or loops yet.
 |---------|-------------|
 | `ls [FOLDER]` | List what is in a folder |
 | `cat FILES` | Show files, or without arguments, its input (Ctrl+D ends what you type) |
+| `vim FILE` | The editor. See [vim](#vim) |
 | `more FILE` | Show a file one screen at a time. Also `help \| more` |
 | `grep TEXT [FILES]` | Show the lines that contain a text |
 | `head [LINES [FILE]]` | Show the first lines, 10 if you don't say how many |
@@ -365,7 +390,7 @@ CPU: ARM Cortex-A72 (ARMv8-A) x 4 cores
 Timer: 62500000 Hz
 Scheduler: preemptive round-robin on all cores (100ms quantum)
 Max tasks: 16
-Memory: 1965 MB free / 1966 MB total
+Memory: 1916 MB free / 1950 MB total
 Screen: 1280 x 720 pixels, 160 x 45 characters
 
 rpi4:/> burn
@@ -435,7 +460,7 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 A process is a task that runs a program in user mode (EL0), with its own page tables. Start one from the shell, or with `spawn()` in a program or `process_create()` with a path in the kernel. Addresses below 512GB are the kernel's, and user mode can't use them. From `PROCESS_BASE` (`0x8000000000`) up, each process has its own memory: code, constants (read-only), variables, a heap that starts empty, and a stack at the very end. That is 64KB, or what the program asks for when it is linked (`-z stack-size=`), up to 64MB.
 
-* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info`, `draw`, `seek`, `path_info`, `fd_info`, `rename`, `resize_file`, `set_file_time`, `copy_fd`, `read_folder`, `get_clock`, `set_clock`, `map_memory`, `unmap_memory`, `fd_ready` and `raw_output`
+* **System calls** — a program can't use the serial port or the scheduler itself. It puts a number in `x8` and arguments in `x0`-`x3`, and runs `svc #0`, which enters the kernel. The calls are listed in `include/syscall.h`: `exit`, `write`, `sleep`, `getpid`, `yield`, `open`, `close`, `read`, `read_key`, `spawn`, `wait`, `list_dir`, `remove`, `make_dir`, `change_dir`, `get_dir`, `list_tasks`, `kill`, `catch_ctrl_c`, `system_info`, `make_pipe`, `fd_kind`, `disk_info`, `resize_heap`, `screen_info`, `draw`, `seek`, `path_info`, `fd_info`, `rename`, `resize_file`, `set_file_time`, `copy_fd`, `read_folder`, `get_clock`, `set_clock`, `map_memory`, `unmap_memory`, `fd_ready`, `raw_output` and `text_size`
 * **Errors** — a call that fails returns a number below 0 that says why, such as `ERR_NOT_FOUND` (`include/syscall.h` has the list). `error_text()` turns it into text, so programs can say `can't open x: there is no such file or folder`
 * **Checked pointers** — the kernel only accepts addresses in the process's own memory (`vm_copy_from_user()`, `vm_copy_to_user()`), so a program can't make the kernel read or change something for it
 * **Arguments** — the kernel puts them at the start of the new process's stack, and `main(int argc, char *argv[])` gets them
@@ -478,6 +503,7 @@ four_t a = { 1, 2, 3, 4 }, b = a * a;       // 4 multiplications in one instruct
 The firmware gives the kernel a framebuffer: memory with one number, `0xRRGGBB`, for each pixel. What is written there appears on the display.
 
 * **Text** — every character for the serial port also goes to `screen.c`. That only notes which character is where, because interrupts are off at that moment. A kernel task draws what has changed, up to 50 times per second. So a lot of output doesn't have to wait for the drawing
+* **Two pages** — a program such as vim uses the second one (`\033[?1049h`), and the first one is still there when it ends. If the terminal on the serial port is smaller than the screen, `text_size()` makes the second page that small too, because what scrolls in one must also scroll in the other
 * **Pictures** — a program prepares pixels in its own memory, and `draw()` copies them to a part of the screen. Only a program in the foreground can do that. The text it prints meanwhile isn't lost: it appears when the program ends or calls `draw(0)`
 * **Cache** — the graphics processor doesn't see what is in the cores' caches, so this memory is mapped as not cacheable
 * **Kernel faults** — the report also appears on the screen
@@ -554,7 +580,7 @@ What is different from Linux:
 * **Starting programs** — `posix_spawn()`, `system()` and `popen()` work. `fork()` doesn't. `exec...()` starts the new program, waits for it and ends with the same exit code. `system()` uses the shell of this OS, which has no variables, `if` or loops
 * **Environment** — a program always starts with the same variables: `PATH`, `HOME`, `TERM` and `TMPDIR`
 * **Signals** — a program can send them to itself, and handle Ctrl+C as `SIGINT`. The handler only runs when the program reads, writes, sleeps or waits. Ctrl+\\ always stops it
-* **Terminal** — `tcsetattr()` works, also for single keys without echo. The size of the window is that of the screen on HDMI, 160 x 45, also on the serial port
+* **Terminal** — `tcsetattr()` works, also for single keys without echo. The size of the window is what both the terminal on the serial port and the screen on HDMI have room for. The library asks the terminal where its cursor is after moving it far away. `TERM` is `xterm-256color`
 * **Not there** — threads, sockets, links, users, permissions and shared libraries. Functions for them return an error
 * **Random numbers** — `getrandom()` uses the clock. That is enough for games, but not for passwords
 
@@ -570,10 +596,10 @@ With the C library, see above. With the small one:
 | Address Range | Size | Description |
 |---------------|------|-------------|
 | `0x00000000 - 0x0007FFFF` | 512KB | Firmware / spin table |
-| `0x00080000+` | ~600KB | Kernel code + data + BSS + stack |
+| `0x00080000+` | ~1MB | Kernel code + data + BSS + stack |
 | after the kernel | 32KB per GB of RAM | Bitmap of the page allocator |
 | up to `~0x3B400000` | ~930MB | Page allocator + heap. The firmware says where it ends |
-| `0x08000000` | up to 16MB | `programs.tar`, read once at boot, and the time from QEMU at the end. Not handed out |
+| `0x08000000` | up to 32MB | `programs.tar`, read once at boot, and the time from QEMU at the end. Not handed out |
 | `~0x3B400000 - 0x3FFFFFFF` | ~76MB | The graphics processor's, with the screen in it |
 | `0x40000000 - 0xFBFFFFFF` | up to 3GB | Page allocator, on boards with 2GB or more |
 | `0x100000000 - 0x1FFFFFFFF` | 4GB | Page allocator, on boards with 8GB |

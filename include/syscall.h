@@ -87,6 +87,10 @@
 #define SYS_RAWOUT  39  // raw_output(on): normally, '\n' also goes back to the start of the line
                         //   on the serial port and the screen. on = 1 turns that off for this
                         //   process. Returns 0.
+#define SYS_TEXTSIZE 40 // text_size(rows, columns): this process only uses this part of the second
+                        //   page of text, which ESC [ ? 1049 h shows, because the terminal on the
+                        //   serial port is smaller than the screen. 0, 0 = all of it. Only in the
+                        //   foreground. If that page shows now, a new size clears it. Returns 0.
 
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense

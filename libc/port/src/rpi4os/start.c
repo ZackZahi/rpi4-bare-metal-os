@@ -19,7 +19,7 @@ unsigned long __rpi4os_stack_size(void)
 hidden void __rpi4os_start(unsigned long *block, long argc, char **argv)
 {
 	// A program can't give its environment to one that it starts. So they all have this.
-	static char *const defaults[] = { "PATH=/bin", "TERM=xterm", "TMPDIR=/tmp", 0 };
+	static char *const defaults[] = { "PATH=/bin", "TERM=xterm-256color", "TMPDIR=/tmp", 0 };
 	static char on_card[] = "HOME=/sd", in_ram[] = "HOME=/";
 	static unsigned long random[2];
 

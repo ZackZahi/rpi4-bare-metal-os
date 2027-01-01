@@ -10,7 +10,7 @@
 // Where it is loaded. Same number in the Makefile and in config.txt. memory.c
 // never hands out this memory, so nothing overwrites it.
 #define PROGRAMS_TAR_ADDR   0x08000000UL
-#define PROGRAMS_TAR_MAX    (16UL * 1024 * 1024)
+#define PROGRAMS_TAR_MAX    (32UL * 1024 * 1024)
 
 // `make run` has QEMU put the date in the last 8 bytes of that: seconds since 1970 in the low
 // half, and this in the high half. Same numbers in the Makefile.

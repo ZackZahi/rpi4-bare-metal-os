@@ -11,6 +11,7 @@
 // Modifiers
 #define CTRL        0x11        // Left or right
 #define SHIFT       0x22
+#define ALT         0x44
 #define COMMAND     0x88        // The Windows key, or Cmd
 
 // Codes of keys
@@ -18,6 +19,7 @@
 #define KEY_A           0x04
 #define KEY_Z           0x1D
 #define KEY_CAPS_LOCK   0x39
+#define KEY_F1          0x3A
 #define KEY_INSERT      0x49
 #define KEY_NUM_LOCK    0x53
 #define KEYPAD_FIRST    0x54
@@ -46,6 +48,11 @@ static const char *const special[] = {
     "C", "D", "B", "A",                     // Right, Left, Down, Up
 };
 
+// From KEY_F1 on. The first 4 have an 'O' instead of a '['.
+static const char *const function[] = {
+    "P", "Q", "R", "S", "15~", "17~", "18~", "19~", "20~", "21~", "23~", "24~",
+};
+
 static const char keypad[] = "/*-+\r1234567890.";
 
 // From KEYPAD_1 on, if Num Lock is off. The same as in special[].
@@ -62,10 +69,21 @@ static struct {
     unsigned long when;         // Time of the next repeat
 } repeat;
 
-static void type_special(const char *code) {
-    char keys[4] = { '\x1B', '[' };
+// With Shift, Alt or Ctrl, a number for those comes before the end: Ctrl and Right is
+// Escape [ 1 ; 5 C, and with Page Up it is Escape [ 5 ; 5 ~. All terminals do that like xterm.
+static void type_special(const char *code, unsigned char modifiers) {
+    int held = ((modifiers & SHIFT) ? 1 : 0) + ((modifiers & ALT) ? 2 : 0) +
+               ((modifiers & CTRL) ? 4 : 0);
+    char keys[8] = { '\x1B', '[' };
     int length = 2;
-    while (*code) keys[length++] = *code++;
+    if (!held && code[0] >= 'P' && code[0] <= 'S') keys[1] = 'O';
+    if (held && code[1] == '\0') keys[length++] = '1';
+    while (code[1]) keys[length++] = *code++;
+    if (held) {
+        keys[length++] = ';';
+        keys[length++] = '1' + held;
+    }
+    keys[length++] = *code;
     uart_type(keys, length);
 }
 
@@ -73,14 +91,18 @@ static void type_key(unsigned char key, unsigned char modifiers) {
     if (modifiers & COMMAND) return;    // A shortcut, but not one of ours
 
     if (key >= KEY_INSERT && key < KEY_INSERT + sizeof(special) / sizeof(special[0])) {
-        type_special(special[key - KEY_INSERT]);
+        type_special(special[key - KEY_INSERT], modifiers);
+        return;
+    }
+    if (key >= KEY_F1 && key < KEY_F1 + sizeof(function) / sizeof(function[0])) {
+        type_special(function[key - KEY_F1], modifiers);
         return;
     }
 
     char c;
     if (key >= KEYPAD_FIRST && key <= KEYPAD_LAST) {
         if (key >= KEYPAD_1 && !(lights & LIGHT_NUM_LOCK)) {
-            if (keypad_special[key - KEYPAD_1]) type_special(keypad_special[key - KEYPAD_1]);
+            if (keypad_special[key - KEYPAD_1]) type_special(keypad_special[key - KEYPAD_1], modifiers);
             return;
         }
         c = keypad[key - KEYPAD_FIRST];
@@ -97,7 +119,11 @@ static void type_key(unsigned char key, unsigned char modifiers) {
     // Ctrl with a letter, or with one of [ \ ] ^ _, is a character of its own
     if ((modifiers & CTRL) && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= '_')))
         c &= 0x1F;
-    uart_type(&c, 1);
+
+    // Alt is an Escape in front. But not for Ctrl+C and Ctrl+\, which stop a program.
+    char keys[2] = { '\x1B', c };
+    int alt = (modifiers & ALT) && c != 3 && c != 0x1C;
+    uart_type(alt ? keys : &c, alt ? 2 : 1);
 }
 
 static int is_down(const keyboard_t *keyboard, unsigned char key) {

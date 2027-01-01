@@ -1,0 +1,82 @@
+# runtime.txt - Which of vim's own files go to /usr/share/vim/vim92
+#
+# All of them would be 50MB, and programs.tar has room for 32. Each line is a file, a folder, or a
+# pattern. '!' leaves something out again. After '+' come languages: for each, vim has a file
+# in syntax/ (the colors), and often in ftplugin/ and indent/ too. Everything there is to choose from
+# is in vim/build/vim-*/runtime. After a change here, run `make`.
+
+defaults.vim
+filetype.vim
+ftoff.vim
+ftplugin.vim
+ftplugof.vim
+indent.vim
+indoff.vim
+optwin.vim
+scripts.vim
+autoload/dist
+autoload/*complete.vim
+!autoload/python*complete.vim
+!autoload/rubycomplete.vim
+!autoload/phpcomplete.vim
+!autoload/sqlcomplete.vim
+autoload/modula2.vim
+autoload/paste.vim
+autoload/python.vim
+autoload/tohtml.vim
+autoload/tutor.vim
+autoload/vimgoto.vim
+colors
+!colors/tools
+compiler/bash.vim
+compiler/cargo.vim
+compiler/gcc.vim
+compiler/make.vim
+compiler/rustc.vim
+compiler/zig*.vim
+import
+pack/dist/opt/cfilter
+pack/dist/opt/comment
+pack/dist/opt/helptoc
+pack/dist/opt/hlyank
+pack/dist/opt/justify
+pack/dist/opt/matchit
+pack/dist/opt/netrw
+pack/dist/opt/nohlsearch
+plugin/matchparen.vim
+plugin/netrwPlugin.vim
+plugin/tohtml.vim
+plugin/tutor.vim
+spell/en.utf-8.spl
+tutor/en
+tutor/tutor.tutor
+tutor/tutor.tutor.json
+
+# The help, but not about other systems, or what changed in each version
+doc/*.txt
+doc/tags
+!doc/version*.txt
+!doc/todo.txt
+!doc/os_*.txt
+doc/os_unix.txt
+!doc/if_*.txt
+!doc/ft_*.txt
+!doc/gui_*.txt
+!doc/netbeans.txt
+!doc/workshop.txt
+!doc/hangulin.txt
+!doc/pi_getscript.txt
+!doc/pi_vimball.txt
+
+syntax/syntax.vim
+syntax/synload.vim
+syntax/syncolor.vim
+syntax/nosyntax.vim
+syntax/manual.vim
+syntax/shared/typescriptcommon.vim
+syntax/shared/hgcommitDiff.vim
+
++ asm bash c cmake conf config cpp css csv ctrlh diff dosini dot doxygen dtd dts git gitcommit
++ gitconfig gitignore go help html java javascript json jsonc ld log lua make man markdown perl
++ pod python python2 qf ruby rust sed sh sql sqloracle svg tar tcl toml tutor typescript vb vim viminfo
++ vimnormal xml yaml zig

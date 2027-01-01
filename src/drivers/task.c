@@ -414,6 +414,7 @@ static int create_task(const char *name, void (*entry_point)(void),
     task->survives_ctrl_c = 0;
     task->catches_ctrl_c = 0;
     task->raw_output = 0;
+    task->text_rows = task->text_columns = 0;
     task->ran = 0;
     fp_clear(&task->fp);        // It shouldn't see what the last program in this slot left
     if (child) {

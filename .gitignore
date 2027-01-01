@@ -9,5 +9,9 @@ programs.tar
 libc/build/
 libc/musl-*.tar.gz*
 
+# The editor (vim/vim.mk)
+vim/build/
+vim/vim-*.tar.gz*
+
 # macOS
 .DS_Store

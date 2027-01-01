@@ -1,0 +1,188 @@
+--- a/src/os_unix.c
++++ b/src/os_unix.c
+@@ -1380,7 +1380,7 @@
+     if (ignore_sigtstp)
+ 	return;
+ 
+-#if defined(SIGTSTP)
++#if defined(SIGTSTP) && !defined(__rpi4os__)	// Nobody could continue it
+     in_mch_suspend = TRUE;
+ 
+     out_flush();	    // needed to make cursor visible on some systems
+@@ -4491,6 +4491,7 @@
+     void
+ mch_set_shellsize(void)
+ {
++#if !defined(__rpi4os__)	// The screen on HDMI can't get another size
+     if (*T_CWS)
+     {
+ 	/*
+@@ -4502,6 +4503,7 @@
+ 	out_flush();
+ 	screen_start();			// don't know where cursor is now
+     }
++#endif
+ }
+ 
+ #endif // VMS
+@@ -4883,6 +4885,11 @@
+ 	    x = vms_sys((char *)cmd, ofn, ifn);
+ 	else
+ 	    x = system((char *)cmd);
++# elif defined(__rpi4os__)
++	// system() already starts the shell, and one in another one would need more quotes
++	(void)newcmd;
++	x = system((char *)cmd);
++	x = WIFEXITED(x) ? WEXITSTATUS(x) : 128 + WTERMSIG(x);
+ # else
+ 	newcmd = alloc(STRLEN(p_sh)
+ 		+ (extra_shell_arg == NULL ? 0 : STRLEN(extra_shell_arg))
+@@ -7151,6 +7158,7 @@
+ 	else if (STRCMP(p_sh + len - 3, "zsh") == 0)
+ 	    shell_style = STYLE_PRINT;
+     }
++#ifndef __rpi4os__	// Our shell has no functions, so it can only do "echo"
+     if (shell_style == STYLE_ECHO)
+     {
+ 	if (strstr((char *)gettail(p_sh), "bash") != NULL)
+@@ -7158,6 +7166,7 @@
+ 	else if (strstr((char *)gettail(p_sh), "sh") != NULL)
+ 	    shell_style = STYLE_VIMGLOB;
+     }
++#endif
+ 
+     // Compute the length of the command.  We need 2 extra bytes: for the
+     // optional '&' and for the NUL.
+@@ -8803,7 +8812,47 @@
+ #endif // USE_XSMP
+ 
+ #if defined(FEAT_RELTIME)
+-# if defined(PROF_NSEC)
++# if defined(__rpi4os__)
++/*
++ * This OS has no signal for when a time is over. So whoever uses the flag has to call
++ * check_timeout() now and then.
++ */
++static volatile sig_atomic_t timeout_flag = FALSE;
++static long		     timeout_end = 0;	// in msec, 0 = no timeout
++
++    static long
++msec_now(void)
++{
++    struct timespec now;
++
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++    void
++stop_timeout(void)
++{
++    timeout_end = 0;
++    timeout_flag = FALSE;
++}
++
++    volatile sig_atomic_t *
++start_timeout(long msec)
++{
++    timeout_flag = FALSE;
++    timeout_end = msec_now() + msec;
++    return &timeout_flag;
++}
++
++    void
++check_timeout(void)
++{
++    static int	calls = 0;
++
++    if (timeout_end != 0 && ++calls % 16 == 0 && msec_now() >= timeout_end)
++	timeout_flag = TRUE;
++}
++# elif defined(PROF_NSEC)
+ /*
+  * Implement timeout with timer_create() and timer_settime().
+  */
+--- a/src/term.c
++++ b/src/term.c
+@@ -486,6 +486,15 @@
+     {(int)KS_MS,	"y"},
+     {(int)KS_UT,	"y"},
+     {(int)KS_LE,	"\b"},
++#ifdef __rpi4os__
++    // Elsewhere, these come from the system's terminal library
++    {(int)KS_CCO,	"256"},
++    {(int)KS_CAB,	"\033[4%dm"},
++    {(int)KS_CAF,	"\033[3%dm"},
++    {(int)KS_OP,	"\033[39;49m"},
++    {(int)KS_CZH,	"\033[3m"},
++    {(int)KS_CZR,	"\033[23m"},
++#endif
+     {(int)KS_VI,	"\033[?25l"},
+     {(int)KS_VE,	"\033[?25h"},
+     {(int)KS_VS,	"\033[?12h"},
+@@ -3386,6 +3395,10 @@
+ 		&& ((p[1] >= '0' && p[1] <= '6') || p[1] == '8')
+ 		&& p[2] == NUL))
+ 	return (char_u *)"dark";
++# ifdef __rpi4os__
++    // The screen on HDMI is black, and can't be asked
++    return (char_u *)"dark";
++# endif
+     return (char_u *)"light";
+ #endif
+ }
+--- a/src/ui.c
++++ b/src/ui.c
+@@ -616,7 +616,7 @@
+     mch_suspend();
+ }
+ 
+-#if !defined(UNIX) || !defined(SIGTSTP)
++#if !defined(UNIX) || !defined(SIGTSTP) || defined(__rpi4os__)
+ /*
+  * When the OS can't really suspend, call this function to start a shell.
+  * This is never called in the GUI.
+--- a/src/optiondefs.h
++++ b/src/optiondefs.h
+@@ -2382,7 +2382,7 @@
+     {"shellxquote", "sxq",  P_STRING|P_VI_DEF|P_SECURE,
+ 			    (char_u *)&p_sxq, PV_NONE, NULL, NULL,
+ 			    {
+-#if defined(UNIX) && defined(USE_SYSTEM)
++#if defined(UNIX) && defined(USE_SYSTEM) && !defined(__rpi4os__)
+ 			    (char_u *)"\"",
+ #else
+ 			    (char_u *)"",
+--- a/src/regexp_bt.c
++++ b/src/regexp_bt.c
+@@ -3281,6 +3281,9 @@
+     static int
+ bt_did_time_out(int *timed_out)
+ {
++# ifdef __rpi4os__
++    check_timeout();
++# endif
+     if (*timeout_flag)
+     {
+ 	if (timed_out != NULL)
+--- a/src/regexp_nfa.c
++++ b/src/regexp_nfa.c
+@@ -4262,6 +4262,9 @@
+     static int
+ nfa_did_time_out(void)
+ {
++# ifdef __rpi4os__
++    check_timeout();
++# endif
+     if (*timeout_flag)
+     {
+ 	if (nfa_timed_out != NULL)
+--- a/src/proto/os_unix.pro
++++ b/src/proto/os_unix.pro
+@@ -94,5 +94,6 @@
+ void xsmp_close(void);
+ void stop_timeout(void);
+ volatile sig_atomic_t *start_timeout(long msec);
++void check_timeout(void);
+ void delete_timer(void);
+ // vim: ft=c

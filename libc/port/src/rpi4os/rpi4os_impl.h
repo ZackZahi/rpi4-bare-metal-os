@@ -14,3 +14,7 @@ hidden int __rpi4os_status(const process_end_t *end);
 
 // How big the stack is that the linker asked for
 hidden unsigned long __rpi4os_stack_size(void);
+
+// Instead of mmap() and munmap(), for malloc() only
+hidden void *__rpi4os_malloc_map(void *address, unsigned long size, int protection, int flags, int fd, long offset);
+hidden int __rpi4os_malloc_unmap(void *address, unsigned long size);

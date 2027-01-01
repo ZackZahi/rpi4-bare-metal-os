@@ -1,0 +1,46 @@
+malloc() keeps memory that it used before, instead of returning it to the kernel each time. See
+libc/port/src/rpi4os/memory.c. That memory isn't all 0, which malloc() and calloc() counted on.
+
+--- a/src/malloc/mallocng/glue.h
++++ b/src/malloc/mallocng/glue.h
+@@ -35,7 +35,10 @@
+ 
+ #define brk(p) ((uintptr_t)__syscall(SYS_brk, p))
+ 
+-#define mmap __mmap
++// Ours keep some memory (see src/rpi4os/memory.c)
++#include "../../rpi4os/rpi4os_impl.h"
++#define mmap __rpi4os_malloc_map
++#define munmap __rpi4os_malloc_unmap
+ #define madvise __madvise
+ #define mremap __mremap
+ 
+--- a/src/malloc/mallocng/malloc.c
++++ b/src/malloc/mallocng/malloc.c
+@@ -280,6 +280,9 @@
+ 	m->last_idx = cnt-1;
+ 	m->freeable = 1;
+ 	m->sizeclass = sc;
++	// Used memory isn't cleared, but these bytes must be 0
++	for (int i=0; m->maplen && i<=cnt; i++)
++		p[UNIT+i*get_stride(m)-4] = 0;
+ 	return m;
+ }
+ 
+@@ -324,6 +327,7 @@
+ 		g->freeable = 1;
+ 		g->sizeclass = 63;
+ 		g->maplen = (needed+4095)/4096;
++		((char *)p)[UNIT-4] = ((char *)p)[g->maplen*4096UL-4] = 0;
+ 		g->avail_mask = g->freed_mask = 0;
+ 		// use a global counter to cycle offset in
+ 		// individually-mmapped allocations.
+@@ -381,7 +385,5 @@
+ 
+ int is_allzero(void *p)
+ {
+-	struct meta *g = get_meta(p);
+-	return g->sizeclass >= 48 ||
+-		get_stride(g) < UNIT*size_classes[g->sizeclass];
++	return 0;
+ }

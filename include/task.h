@@ -72,6 +72,7 @@ typedef struct task {
     int survives_ctrl_c;        // While it has lent out the keyboard
     int catches_ctrl_c;         // While it has the keyboard itself
     int raw_output;             // For the raw_output system call
+    unsigned short text_rows, text_columns;     // For the text_size system call, 0 = not used
     unsigned long ran;          // How long it was on a core, in timer_get_ticks() units,
     unsigned long started;      // without the time since it got the one that it is on now
     fp_state_t fp;              // While it isn't on a core

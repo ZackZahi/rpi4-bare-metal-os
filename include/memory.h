@@ -9,7 +9,7 @@
 //   0x00080000 - __stack_top : Kernel code + data + BSS, core 0's stack
 //   then                     : Bitmap, 32KB for each GB of RAM
 //   then                     : Heap (256KB), and pages to hand out
-//   0x08000000 - 0x08FFFFFF  : programs.tar (tar.h), never handed out
+//   0x08000000 - 0x09FFFFFF  : programs.tar (tar.h), never handed out
 //   ~0x3B400000 - 0x3FFFFFFF : The graphics processor's (the firmware says where it starts)
 //   0x40000000 - 0xFBFFFFFF  : More pages, on boards with 2GB or more
 //   0xFC000000 - 0xFFFFFFFF  : Devices, no RAM

@@ -29,6 +29,7 @@ void screen_show_fatal(void);
 // For the system calls. screen_draw() only takes the screen of the current process.
 int screen_get_info(screen_info_t *info);
 int screen_draw(const screen_area_t *area);
+int screen_set_text_size(unsigned long rows, unsigned long columns);
 
 // A process has ended, or doesn't want to draw any more: if the screen is showing what it
 // drew, show the text again. Can be called with scheduler_lock held.

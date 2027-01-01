@@ -525,6 +525,10 @@ static long sys_raw_output(unsigned long on) {
     return 0;
 }
 
+static long sys_text_size(unsigned long rows, unsigned long columns) {
+    return task_is_foreground() ? screen_set_text_size(rows, columns) : ERR_KEYBOARD;
+}
+
 static long do_syscall(unsigned long number, unsigned long a, unsigned long b, unsigned long c,
                        unsigned long d) {
     switch (number) {
@@ -568,6 +572,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_UNMAP:  return sys_unmap(a, b);
         case SYS_READY:  return sys_ready(a);
         case SYS_RAWOUT: return sys_raw_output(a);
+        case SYS_TEXTSIZE: return sys_text_size(a, b);
         default:         return ERR_ARGUMENT;
     }
 }

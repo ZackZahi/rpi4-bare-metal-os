@@ -162,8 +162,11 @@ long __rpi4os_terminal_read(int fd, char *buf, unsigned long size, int nonblock)
 		if (nonblock && !count && !(os(SYS_READY, fd, 0, 0) & READY_READ)) return -EAGAIN;
 		const int usual = ISIG | ICANON | ECHO;
 		if ((settings.c_lflag & usual) == usual && settings.c_iflag & ICRNL && !count &&
-			!__rpi4os_catches())
-			return __rpi4os_result(os(SYS_READ, fd, buf, size));
+			!__rpi4os_catches()) {
+			long result = os(SYS_READ, fd, buf, size);
+			// The kernel doesn't read from 1 and 2, or a copy of those
+			if (result != ERR_NOT_OPEN) return __rpi4os_result(result);
+		}
 		if (!lines) return read_keys(buf, size);
 		int error = read_line();
 		if (error) return error;
@@ -184,18 +187,81 @@ static long set_settings(const struct termios *new)
 	return 0;
 }
 
+// Ask the terminal on the serial port where its cursor is, after sending that to a corner that is
+// surely too far away. The answer is ESC [ row ; column R. The screen on HDMI never answers. Returns
+// 1 if there was an answer.
+static int ask_size(unsigned *rows, unsigned *columns)
+{
+	static const char question[] = "\0337\033[9999;9999H\033[6n\0338";
+	static int nobody;	// Only wait for that once
+	static unsigned size[2];
+	static long when;	// Some programs ask several times in a row
+	int output = FD_OUTPUT;
+	if (os(SYS_KIND, output, 0, 0) != KIND_SERIAL) output = FD_ERRORS;
+	if (nobody || os(SYS_KIND, output, 0, 0) != KIND_SERIAL) return 0;
+	if (when && os(SYS_CLOCK, CLOCK_UPTIME, 0, 0) - when < 500000) {
+		*rows = size[0];
+		*columns = size[1];
+		return 1;
+	}
+	take_keys();		// What was typed before isn't the answer
+	unsigned start = count;
+	if (start > sizeof keys / 2) return 0;
+	// In the background, nobody would get the answer. This makes no sense, so it changes
+	// nothing, but the error says where we are.
+	if (os(SYS_TEXTSIZE, 1, 0, 0) == ERR_KEYBOARD) return 0;
+	os(SYS_WRITE, output, question, sizeof question - 1);
+
+	long until = os(SYS_CLOCK, CLOCK_UPTIME, 0, 0) + 300000;
+	while (1) {
+		take_keys();
+		// It can be between keys that the user types
+		for (unsigned i = start; i < count; i++) {
+			unsigned number[2] = { 0, 0 }, which = 0, n = i;
+			#define KEY(n) ((n) < count ? keys[(first + (n)) % sizeof keys] : 0)
+			if (KEY(n) != 27 || KEY(n + 1) != '[') continue;
+			for (n += 2; which < 2; n++) {
+				unsigned char key = KEY(n);
+				if (key >= '0' && key <= '9' && number[which] < 1000)
+					number[which] = number[which] * 10 + key - '0';
+				else if (key != (which++ ? 'R' : ';'))
+					break;
+			}
+			if (KEY(n - 1) != 'R' || which != 2 || number[0] < 2 || number[1] < 2) continue;
+			for (; n < count; n++, i++) keys[(first + i) % sizeof keys] = KEY(n);
+			count = i;
+			*rows = size[0] = number[0];
+			*columns = size[1] = number[1];
+			when = os(SYS_CLOCK, CLOCK_UPTIME, 0, 0);
+			return 1;
+		}
+		if (os(SYS_CLOCK, CLOCK_UPTIME, 0, 0) >= until) break;
+		os(SYS_SLEEP, 2, 0, 0);
+	}
+	nobody = 1;
+	return 0;
+}
+
+// The same text goes to the serial port and to the screen on HDMI, which can have another size.
+// A program must only use what both have.
 static long window_size(struct winsize *size)
 {
 	screen_info_t info;
+	unsigned rows = 24, columns = 80;
+	int screen = os(SYS_SCREEN, &info, 0, 0) >= 0;
+	int serial = ask_size(&rows, &columns);
 	memset(size, 0, sizeof *size);
-	size->ws_row = 24;
-	size->ws_col = 80;
-	// The one on the serial port can be bigger or smaller, but nobody can know that
-	if (os(SYS_SCREEN, &info, 0, 0) < 0) return 0;
-	size->ws_row = info.rows;
-	size->ws_col = info.columns;
-	size->ws_xpixel = info.width;
-	size->ws_ypixel = info.height;
+	if (screen) {
+		if (!serial || rows > info.rows) rows = info.rows;
+		if (!serial || columns > info.columns) columns = info.columns;
+		// For programs that use the second page of the screen, so that it scrolls in the
+		// right place
+		os(SYS_TEXTSIZE, rows, columns, 0);
+		size->ws_xpixel = columns * (info.width / info.columns);
+		size->ws_ypixel = rows * (info.height / info.rows);
+	}
+	size->ws_row = rows;
+	size->ws_col = columns;
 	return 0;
 }
 

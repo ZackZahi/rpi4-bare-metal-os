@@ -233,7 +233,9 @@ static int next_key(void) {
 // The arrows and some other keys arrive as several: Escape, '[' and a letter, or
 // a number and '~'. Returns the letter, the digit, or 0 if it is something else.
 static int read_escape(void) {
-    if (next_key() != '[') return 0;
+    int kind = next_key();
+    if (kind == 'O') next_key();        // F1 to F4
+    if (kind != '[') return 0;
     int first = next_key();
     if (first < '0' || first > '9') return first;
     int key, length = 1;
@@ -314,6 +316,8 @@ static void read_command(void) {
 
 typedef enum {
     WORD,           // Still with its quotes
+    GROUP,          // ( commands ), without the brackets
+    ERRORS_TOO,     // 2>&1
     PIPE,           // |
     TO_FILE,        // >
     ADD_TO_FILE,    // >>
@@ -328,24 +332,42 @@ typedef enum {
 
 static struct {
     token_type_t type;
-    const char *text;       // Of a WORD
+    const char *text;       // Of a WORD or GROUP
 } tokens[MAX_TOKENS + 1];
+
+// Skip one character, or a part in quotes, or a \ and what is after it
+static const char *skip_piece(const char *s) {
+    if (*s == '\\' && s[1]) return s + 2;
+    if (*s != '"' && *s != '\'') return s + 1;
+    char quote = *s++;
+    while (*s && *s != quote) s += quote == '"' && *s == '\\' && s[1] ? 2 : 1;
+    return *s ? s + 1 : 0;      // 0 if the quote is not closed
+}
 
 // Returns 0, or what is wrong
 static const char *split_line(const char *s) {
     static const struct { const char *text; token_type_t type; } signs[] = {
-        { "||", OR }, { "|", PIPE }, { "&&", AND }, { "&", BACKGROUND }, { ";", NEXT },
+        { "||", OR }, { "|", PIPE }, { "2>&1", ERRORS_TOO }, { "&&", AND }, { "&", BACKGROUND }, { ";", NEXT }, { "\n", NEXT },
         { ">>", ADD_TO_FILE }, { ">", TO_FILE }, { "2>", ERRORS_TO_FILE }, { "<", FROM_FILE }
     };
     // Every word gets a 0 at the end. The character after it isn't copied, or it is a
     // sign that follows directly, so twice the size is always enough.
-    static char text[2 * SCRIPT_MAX];
+    // The longest one comes from "sh -c".
+    static char text[2 * EXPANDED_MAX];
     char *out = text;
     int count = 0;
 
     while (1) {
-        while (*s == ' ' || *s == '\t' || *s == '\r') s++;
-        if (*s == '\0' || *s == '#') break;         // The rest is a comment
+        while (*s == ' ' || *s == '\t' || *s == '\r' || starts_with(s, "\\\n"))
+            s += *s == '\\' ? 2 : 1;                // \ before the end of a line joins two lines
+        if (*s == '#')                              // A comment
+            while (*s && *s != '\n') s++;
+        if (*s == '\0') break;
+        // "sh -c" can get several lines. After "|" or ";", or at the start, it means nothing.
+        if (*s == '\n' && (count == 0 || tokens[count - 1].type == PIPE || tokens[count - 1].type >= NEXT)) {
+            s++;
+            continue;
+        }
         if (count == MAX_TOKENS) return "this line has too many words";
 
         token_type_t type = WORD;
@@ -358,13 +380,25 @@ static const char *split_line(const char *s) {
         tokens[count++].text = out;
         if (type != WORD) continue;
 
-        char quote = '\0';
-        while (*s && (quote || (*s != ' ' && *s != '\t' && *s != '\r' && !is_sign(*s)))) {
-            if (quote ? *s == quote : (*s == '"' || *s == '\''))
-                quote = quote ? '\0' : *s;
-            *out++ = *s++;
+        const char *end = s;
+        if (*s == '(') {
+            tokens[count - 1].type = GROUP;
+            for (int depth = 1; depth > 0; ) {
+                if (!(end = skip_piece(end))) return "a quote is not closed";
+                if (*end == '\0') return "a ( is not closed";
+                if (*end == '(') depth++;
+                if (*end == ')') depth--;
+            }
+            for (s++; s < end; ) *out++ = *s++;
+            s++;
+        } else {
+            while (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n' && !is_sign(*end))
+                if (!(end = skip_piece(end))) return "a quote is not closed";
+            while (s < end) {
+                if (starts_with(s, "\\\n")) s += 2;
+                else *out++ = *s++;
+            }
         }
-        if (quote) return "a quote is not closed";
         *out++ = '\0';
     }
     tokens[count].type = END;
@@ -378,20 +412,25 @@ static int is_redirect(token_type_t type) {
 // Returns 0, or what is wrong
 static const char *check_line(void) {
     int has_command = 0;        // Since the last sign that ends one
+    int has_words = 0, has_group = 0;
     int need_command = 0;       // After | && and ||
     for (int i = 0; ; i++) {
         token_type_t type = tokens[i].type;
         if (is_redirect(type)) {
             if (tokens[++i].type != WORD) return "there is no file name after < or >";
             has_command = 1;
-        } else if (type == WORD) {
-            has_command = 1;
+        } else if (type <= ERRORS_TOO) {
+            has_words |= type == WORD;
+            has_group += type == GROUP;
+            if (has_group > 1 || (has_group && has_words))
+                return "( ) must be a whole command. Use quotes if it is text";
+            if (type != ERRORS_TOO) has_command = 1;
         } else {
             if (!has_command && (type != END || need_command))
                 return "a command is missing";
             if (type == END) return 0;
             need_command = type == PIPE || type == AND || type == OR;
-            has_command = 0;
+            has_command = has_words = has_group = 0;
         }
     }
 }
@@ -508,7 +547,11 @@ static void expand(const char *raw) {
     int had_quotes = 0, has_pattern = 0;
     char quote = '\0';
     for (; *raw; raw++) {
-        if (quote ? *raw == quote : (*raw == '"' || *raw == '\'')) {
+        if (*raw == '\\' && raw[1] && (!quote || (quote == '"' &&
+            (raw[1] == '"' || raw[1] == '\\' || raw[1] == '$')))) {
+            add_char(*++raw);           // It has no special meaning then
+            had_quotes = 1;
+        } else if (quote ? *raw == quote : (*raw == '"' || *raw == '\'')) {
             quote = quote ? '\0' : *raw;
             had_quotes = 1;
         } else if (*raw == '$' && quote != '\'' && raw[1] == '?') {
@@ -579,6 +622,7 @@ typedef struct {
     int count;
     const char *input, *output, *errors;
     int add_to_output;
+    int errors_too;             // Errors go where the output goes
     int fds[3];                 // What it gets as FD_KEYBOARD, FD_OUTPUT and FD_ERRORS
     int id;                     // Of the program, or 0 if it isn't running
     int status;
@@ -637,6 +681,10 @@ static int finish_program(stage_t *stage) {
     process_end_t end;
     wait(stage->id, &end, 0);
     stage->status = end.reason == END_EXIT ? end.code : 1;
+    // A program that was stopped can leave the terminal in a strange state: a second screen,
+    // no cursor, other colors, a part that scrolls
+    if (interactive && end.reason != END_EXIT)
+        printf("\0337\033[r\0338\033[?25h\033[?1l\033>\033[?1000;1002;1004;1006;2004;1049l\033[m");
     if (end.reason == END_CTRL_C) return 1;
     // The kernel has already described a fault. With exit code 1, the program
     // itself has said what went wrong. 141 is from the C library, and normal: nobody reads
@@ -658,6 +706,7 @@ static const char help[] =
     "  cd [FOLDER]     Go to a folder (cd .. to go up)\n"
     "  pwd             Show which folder you are in\n"
     "  cat, more FILE  Show a file, at once or one screen at a time\n"
+    "  vim FILE        Edit a file. To leave: Esc, then :wq to save, or :q! not to\n"
     "  write FILE      Replace a file with what you type\n"
     "  note FILE       Add what you type to the end of a file\n"
     "  copy FROM TO    Copy a file\n"
@@ -681,12 +730,14 @@ static const char help[] =
     "  heaptest, floattest, calc '2 * sin(0.5)'\n"
     "\nCombining commands:\n"
     "  A | B           B reads what A prints\n"
-    "  A > FILE        Print to a file. >> adds to the end, 2> is for errors\n"
+    "  A > FILE        Print to a file. >> adds to the end, 2> is for errors,\n"
+    "                  and 2>&1 sends errors where the output goes\n"
     "  A < FILE        Read a file instead of the keyboard\n"
     "  A &             Don't wait for it. The command wait does that later\n"
     "  A ; B           One after the other. && only if A went well, || only if not\n"
     "  *.txt  a?       All names that match\n"
-    "  'a b' \"a b\"     One word. In \"\", $? is still filled in\n"
+    "  (A ; B) > FILE  Several commands as if they were one\n"
+    "  'a b' \"a b\"     One word. In \"\", $? is still filled in. \\ is for one character\n"
     "  $?              How the last command ended, 0 is good\n"
     "\nScripts are files with commands. Start one with sh FILE ARGUMENTS, or by its name\n"
     "if the first line is #!/bin/sh. $1 to $9 are the arguments, $# is how many.\n"
@@ -787,11 +838,25 @@ static int parse_pipeline(int *t) {
         stage_t *stage = &stages[count++];
         int first = word_count;
         stage->input = stage->output = stage->errors = 0;
-        stage->add_to_output = 0;
-        for (; tokens[*t].type == WORD || is_redirect(tokens[*t].type); (*t)++) {
+        stage->add_to_output = stage->errors_too = 0;
+        for (; tokens[*t].type < PIPE || is_redirect(tokens[*t].type); (*t)++) {
             token_type_t type = tokens[*t].type;
             if (type == WORD) {
                 expand(tokens[*t].text);
+                continue;
+            }
+            if (type == ERRORS_TOO) {
+                stage->errors_too = 1;
+                continue;
+            }
+            if (type == GROUP) {
+                // Another shell runs these, with the same $1 and so on
+                const char *args[] = { "/bin/sh", "-c", tokens[*t].text };
+                for (int i = 0; i < 2 + (script_arg_count ? script_arg_count : 1); i++) {
+                    int start = expanded_size;
+                    add_text(i < 3 ? args[i] : script_args[i - 2]);
+                    finish_word(start);
+                }
                 continue;
             }
             // The name goes in the list for a moment, to see that it is one word
@@ -835,6 +900,12 @@ static void close_file(int fd) {
     if (fd >= FD_FILES) close(fd);
 }
 
+// A command's output, and its errors, which can go to the same file
+static void close_output(const stage_t *stage) {
+    close_file(stage->fds[1]);
+    if (stage->fds[2] != stage->fds[1]) close_file(stage->fds[2]);
+}
+
 // Open a file for one of a command's fds, instead of what it had. Returns 0, or -1.
 static int redirect(int *fd, const char *path, int flags) {
     if (!path) return 0;
@@ -872,6 +943,7 @@ static int run_pipeline(int count, int background) {
             redirect(&stage->fds[1], stage->output,
                      to_file | (stage->add_to_output ? OPEN_APPEND : OPEN_TRUNCATE)) == 0 &&
             redirect(&stage->fds[2], stage->errors, to_file | OPEN_TRUNCATE) == 0) {
+            if (stage->errors_too && !stage->errors) stage->fds[2] = stage->fds[1];
             if (stage->count == 0) stage->status = 0;           // Only "> FILE"
             else if (is_builtin(stage->words[0])) {
                 close_file(stage->fds[0]);      // None of them reads anything
@@ -880,7 +952,8 @@ static int run_pipeline(int count, int background) {
         }
         // The programs have these now. If we kept them, nobody would see the end of
         // a pipe.
-        for (int i = 0; i < 3; i++) close_file(stage->fds[i]);
+        close_file(stage->fds[0]);
+        close_output(stage);
         stage->count = 0;
     }
     close_file(input);
@@ -894,8 +967,7 @@ static int run_pipeline(int count, int background) {
         stage->status = run_builtin(stage->count, stage->words);
         output_fd = FD_OUTPUT;
         error_fd = FD_ERRORS;
-        close_file(stage->fds[1]);
-        close_file(stage->fds[2]);
+        close_output(stage);
     }
 
     int stopped = 0;

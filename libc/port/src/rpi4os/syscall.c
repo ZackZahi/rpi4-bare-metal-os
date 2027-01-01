@@ -138,6 +138,8 @@ static long status_flags(int fd)
 	if (!is_open(fd)) return -EBADF;
 	long result = os(SYS_FDINFO, fd, &info, 0);
 	if (result < 0) return ok(result);
+	// As on Unix, where 0, 1 and 2 are all the same open terminal: "ls | vim -" reads from 2
+	if (info.kind == KIND_SERIAL) info.flags |= OPEN_READ | OPEN_WRITE;
 	int f = !(info.flags & OPEN_WRITE) ? O_RDONLY : info.flags & OPEN_READ ? O_RDWR : O_WRONLY;
 	if (info.flags & OPEN_APPEND) f |= O_APPEND;
 	if (flags[fd].nonblock) f |= O_NONBLOCK;

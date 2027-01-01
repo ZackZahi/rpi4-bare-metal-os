@@ -71,6 +71,13 @@ C_PROGRAMS = $(patsubst $(C_DIR)/%.c,%,$(wildcard $(C_DIR)/*.c))
 endif
 C_ELFS = $(C_PROGRAMS:%=$(C_BUILD)/%.elf)
 
+# The editor (see vim/vim.mk). `make VIM=no` leaves it out.
+VIM = $(C_LIBRARY)
+include vim/vim.mk
+ifeq ($(VIM),yes)
+VIM_NEEDED = $(VIM_ELF) $(VIM_FILES)/vimrc
+endif
+
 PROGRAMS_TAR = programs.tar
 PROGRAMS_TAR_ADDR = 0x08000000
 ROOTFS = $(BUILD_DIR)/rootfs
@@ -110,13 +117,17 @@ $(C_ELFS): $(C_BUILD)/%.elf: $(C_DIR)/%.c $(LIBC) libc/program.ld tools/rpi4os-c
 
 # The .elf files in build/user and build/programs have the symbols for debugging. The copies in the
 # archive don't. COPYFILE_DISABLE keeps macOS from adding files of its own.
-$(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS)
+$(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS) $(VIM_NEEDED)
 	rm -rf $(ROOTFS)
 	mkdir -p $(ROOTFS)/bin
-	for p in $(USER_ELFS) $(C_ELFS); do \
+	for p in $(USER_ELFS) $(C_ELFS) $(filter %.elf,$(VIM_NEEDED)); do \
 		$(ARMGNU)-strip -o $(ROOTFS)/bin/$$(basename $$p .elf) $$p || exit 1; \
 	done
-	COPYFILE_DISABLE=1 tar --format=ustar -cf $@ -C $(ROOTFS) bin
+ifneq ($(VIM_NEEDED),)
+	mkdir -p $(ROOTFS)/usr/share
+	cp -Rp $(VIM_FILES) $(ROOTFS)/usr/share/vim
+endif
+	COPYFILE_DISABLE=1 tar --format=ustar -cf $@ -C $(ROOTFS) $$(ls $(ROOTFS))
 
 # Keep the .o files of the programs too
 .SECONDARY: $(USER_ELFS:.elf=.o) $(USER_BUILD)/start.o
@@ -141,7 +152,7 @@ USE_KEYBOARD = -device usb-kbd
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
 # The Pi has no clock that knows the date, so tell the kernel (see include/tar.h)
-SET_DATE = -device loader,addr=0x08FFFFF8,data=0x54494D45$$(printf %08x $$(date +%s)),data-len=8
+SET_DATE = -device loader,addr=0x09FFFFF8,data=0x54494D45$$(printf %08x $$(date +%s)),data-len=8
 
 # With "mon:", Ctrl+C goes to the OS. Without it, that would end QEMU, which now
 # takes Ctrl+A and then X.

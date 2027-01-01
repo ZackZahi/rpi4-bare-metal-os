@@ -1,0 +1,12 @@
+" vimrc - Settings for everyone on this OS. Yours go in /sd/.vimrc, which vim reads after this one.
+"
+" As long as you have none, vim also reads defaults.vim, which turns on colors, the mouse and
+" more. To keep that with your own file, start it with:
+"   source $VIMRUNTIME/defaults.vim
+
+" There is no man, and our grep can't show line numbers
+set keywordprg=:help
+set grepprg=internal
+
+" There is no tee, so the output of :make and :grep only goes to the file that vim reads
+set shellpipe=>%s\ 2>&1

@@ -19,7 +19,7 @@
 
 #define FS_NAME_MAX     256     // Max filename length, with the 0 at the end
 #define FS_PATH_MAX     512     // Max path length
-#define FS_MAX_NODES    256     // Max total files + directories in RAM. Those on the
+#define FS_MAX_NODES    1024    // Max total files + directories in RAM. Those on the
                                 // card only count while they are in use.
 #define FS_MAX_FILE     (64 * 1024 * 1024)  // Max file size in RAM, and for fs_load()
 #define FS_CARD_PATH    "/sd"
