@@ -6,17 +6,22 @@
 //
 // The controller has "channels". We tell a channel which device and endpoint to talk to and
 // where the data is in RAM, and it does the rest by itself. Channel 0 is for control
-// transfers, and each of the others asks one endpoint for news.
+// transfers, and each of the others belongs to one endpoint: it asks that for news, or moves
+// much data (bulk transfers).
 //
-// We don't use its interrupts. The USB task looks at the channels 100 times per second, and
-// while it waits for a control transfer, every millisecond.
+// We only use its interrupts for bulk transfers, where waiting would cost speed. For the rest, the
+// USB task looks at the channels 100 times per second, and while it waits for a control
+// transfer, every millisecond.
 //
 // Everything runs at full speed (12 Mbit/s), even what could go faster. That is plenty for
-// keyboards, and saves us "split transactions", which slow devices need behind a fast hub.
+// keyboards, and saves us "split transactions", which slow devices need behind a fast hub. It
+// limits a network adapter to about 1 MB/s.
 
 #include "usb_host.h"
 #include "mailbox.h"
 #include "mmu.h"
+#include "gic.h"
+#include "smp.h"
 #include "task.h"
 #include "timer.h"
 
@@ -40,6 +45,8 @@
 #define HOST_CONFIG     REG(0x400)
 #define FRAME_INTERVAL  REG(0x404)
 #define FRAME_NUMBER    REG(0x408)
+#define CHANNEL_INTERRUPTS      REG(0x414)      // One bit for each channel
+#define CHANNEL_INTERRUPT_MASK  REG(0x418)
 #define PORT            REG(0x440)
 
 // Each channel
@@ -50,6 +57,7 @@
 #define CHANNEL_SIZE(n)     REG(0x510 + (n) * 0x20)
 #define CHANNEL_MEMORY(n)   REG(0x514 + (n) * 0x20)
 
+#define AHB_INTERRUPTS      (1u << 0)
 #define AHB_WAIT_FOR_WRITES (1u << 4)   // Only Broadcom's version has this
 #define AHB_DMA             (1u << 5)
 
@@ -68,6 +76,7 @@
 #define RESET_IDLE          (1u << 31)
 
 #define IS_HOST             (1u << 0)   // In INTERRUPTS
+#define CHANNELS_INTERRUPT  (1u << 25)  // In INTERRUPTS and INTERRUPT_MASK
 #define HOST_FULL_SPEED     (1u << 2)
 
 #define PORT_CONNECTED      (1u << 0)
@@ -88,6 +97,7 @@
 #define CHANNEL_STOP        (1u << 30)
 #define CHANNEL_START       (1u << 31)
 #define TYPE_CONTROL        0u
+#define TYPE_BULK           2u
 #define TYPE_INTERRUPT      3u
 
 #define EVENT_COMPLETE      (1u << 0)
@@ -113,14 +123,34 @@ static unsigned char setup_buffer[64] BUFFER;
 static unsigned char control_buffer[USB_MAX_DATA] BUFFER;
 static unsigned char poll_buffers[CHANNELS][USB_MAX_REPORT] BUFFER;
 
+// What a channel from 1 up is for
+typedef enum { FREE, POLL, BULK } use_t;
+static use_t uses[CHANNELS];
+
 static struct {
-    int used;
     int asking;
     usb_target_t device;
     unsigned int endpoint;
     unsigned int packet_size;
     unsigned int next_packet;       // PACKET_DATA0 or PACKET_DATA1
 } polls[CHANNELS];
+
+static struct {
+    usb_target_t device;
+    unsigned int endpoint;
+    int in;
+    unsigned int packet_size;
+    unsigned int next_packet;
+    int busy;
+    void *buffer;
+    unsigned int size;
+} bulks[CHANNELS];
+
+event_t usb_event;
+
+// For starting a channel and for the interrupt handler, which would otherwise switch off the
+// interrupt of a transfer that has only just started
+static spinlock_t channel_lock = SPINLOCK_INIT;
 
 // ---- Waiting ----
 
@@ -147,8 +177,9 @@ static void start_channel(int n, const usb_target_t *device, unsigned int endpoi
     // Our changes must get to the RAM, and nothing in the cache may overwrite what comes in
     cache_clean_range(buffer, size ? size : 1);
 
-    CHANNEL_MASK(n) = 0;
+    unsigned long flags = spin_lock_irqsave(&channel_lock);
     CHANNEL_EVENTS(n) = ALL_EVENTS;
+    CHANNEL_MASK(n) = type == TYPE_BULK ? EVENT_HALTED : 0;
     CHANNEL_SPLIT(n) = 0;
     CHANNEL_SIZE(n) = size | packets << 19 | first_packet << 29;
     // The address without a cache, as the devices see it
@@ -162,9 +193,11 @@ static void start_channel(int n, const usb_target_t *device, unsigned int endpoi
     if (type == TYPE_INTERRUPT && !(FRAME_NUMBER & 1)) channel |= CHANNEL_ODD_FRAME;
     asm volatile("dsb sy" ::: "memory");
     CHANNEL(n) = channel | CHANNEL_START;
+    spin_unlock_irqrestore(&channel_lock, flags);
 }
 
 static void stop_channel(int n) {
+    CHANNEL_MASK(n) = 0;
     if (!(CHANNEL(n) & CHANNEL_START)) return;
     CHANNEL_EVENTS(n) = ALL_EVENTS;
     CHANNEL(n) |= CHANNEL_STOP | CHANNEL_START;
@@ -182,6 +215,25 @@ static int channel_result(int n) {
 
 static unsigned int bytes_left(int n) {
     return CHANNEL_SIZE(n) & 0x7FFFF;
+}
+
+static int find_channel(use_t use) {
+    for (int n = 1; n < CHANNELS; n++) {
+        if (uses[n] != FREE) continue;
+        uses[n] = use;
+        return n;
+    }
+    return -1;
+}
+
+void usb_handle_irq(void) {
+    spin_lock(&channel_lock);
+    unsigned int channels = CHANNEL_INTERRUPTS;
+    // The task looks at the events. Here we only make sure that we aren't called again for them.
+    for (int n = 0; n < CHANNELS; n++)
+        if (channels & (1u << n)) CHANNEL_MASK(n) = 0;
+    spin_unlock(&channel_lock);
+    event_signal(&usb_event);
 }
 
 // ---- Control transfers ----
@@ -267,16 +319,13 @@ static void ask(int n) {
 
 int usb_poll_open(const usb_target_t *device, unsigned int endpoint, unsigned int packet_size) {
     if (packet_size == 0 || packet_size > USB_MAX_REPORT) return -1;
-    for (int n = 1; n < CHANNELS; n++) {
-        if (polls[n].used) continue;
-        polls[n].used = 1;
-        polls[n].device = *device;
-        polls[n].endpoint = endpoint;
-        polls[n].packet_size = packet_size;
-        usb_poll_restart(n);
-        return n;
-    }
-    return -1;
+    int n = find_channel(POLL);
+    if (n < 0) return -1;
+    polls[n].device = *device;
+    polls[n].endpoint = endpoint;
+    polls[n].packet_size = packet_size;
+    usb_poll_restart(n);
+    return n;
 }
 
 void usb_poll_restart(int n) {
@@ -307,7 +356,62 @@ int usb_poll_read(int n, void *data) {
 
 void usb_poll_close(int n) {
     stop_channel(n);
-    polls[n].used = 0;
+    uses[n] = FREE;
+}
+
+// ---- Much data ----
+
+int usb_bulk_open(const usb_target_t *device, unsigned int endpoint, int in,
+                  unsigned int packet_size) {
+    // The sizes that there are at full speed
+    if (packet_size != 8 && packet_size != 16 && packet_size != 32 && packet_size != 64) return -1;
+    int n = find_channel(BULK);
+    if (n < 0) return -1;
+    bulks[n].device = *device;
+    bulks[n].endpoint = endpoint;
+    bulks[n].in = in;
+    bulks[n].packet_size = packet_size;
+    usb_bulk_restart(n);
+    return n;
+}
+
+void usb_bulk_restart(int n) {
+    bulks[n].next_packet = PACKET_DATA0;
+    bulks[n].busy = 0;
+}
+
+void usb_bulk_start(int n, void *buffer, unsigned int size) {
+    bulks[n].buffer = buffer;
+    bulks[n].size = size;
+    bulks[n].busy = 1;
+    start_channel(n, &bulks[n].device, bulks[n].endpoint, TYPE_BULK, bulks[n].in,
+                  bulks[n].next_packet, bulks[n].packet_size, buffer, size);
+}
+
+int usb_bulk_result(int n) {
+    if (!bulks[n].busy || !(CHANNEL_EVENTS(n) & EVENT_HALTED)) return USB_NOTHING;
+    bulks[n].busy = 0;
+    int result = channel_result(n);
+    // The controller itself asks again if the device has nothing, so this is no normal end
+    if (result < 0) return result == USB_STALL ? USB_STALL : USB_ERROR;
+
+    unsigned int size = bulks[n].size;
+    if (bulks[n].in) {
+        unsigned int left = bytes_left(n);
+        size = left < size ? size - left : 0;
+        cache_clean_range(bulks[n].buffer, bulks[n].size);      // Forget our old copy
+    }
+    // An odd number of packets changes which one is next. The last one wasn't full, unless the
+    // buffer was, or what we had to send.
+    unsigned int packets = size / bulks[n].packet_size;
+    if (size % bulks[n].packet_size || size == 0 || (bulks[n].in && size < bulks[n].size)) packets++;
+    if (packets & 1) bulks[n].next_packet ^= PACKET_DATA0 ^ PACKET_DATA1;
+    return size;
+}
+
+void usb_bulk_close(int n) {
+    stop_channel(n);
+    uses[n] = FREE;
 }
 
 // ---- The port ----
@@ -395,7 +499,10 @@ int usb_host_init(void) {
     for (int n = 0; n < CHANNELS; n++)
         stop_channel(n);
 
-    AHB_CONFIG = AHB_DMA | AHB_WAIT_FOR_WRITES;
+    CHANNEL_INTERRUPT_MASK = (1u << CHANNELS) - 1;
+    INTERRUPT_MASK = CHANNELS_INTERRUPT;
+    gic_enable_interrupt(GIC_USB);
+    AHB_CONFIG = AHB_DMA | AHB_WAIT_FOR_WRITES | AHB_INTERRUPTS;
     set_port(PORT_POWER, 0);
     return 0;
 }

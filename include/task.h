@@ -20,6 +20,11 @@ struct vm_space;
 struct fs_files;
 struct msgq;
 
+// Something that can happen again and again, and that tasks can wait for
+typedef struct {
+    volatile unsigned int count;    // How many times it has happened
+} event_t;
+
 // List of tasks. A task is in at most one: the ready queue, the sleep list, or the waiters of a mutex or message queue.
 typedef struct {
     struct task *head;
@@ -51,6 +56,7 @@ typedef struct task {
     unsigned int id;
     char name[32];
     unsigned long sleep_until;  // Wake-up time, in timer_get_ticks() units
+    event_t *event;             // Its sleep also ends when this happens, or 0
     struct task *next;          // Next task in the same queue
     task_queue_t *queue;        // Queue it is in, or 0
     const char *waiting_for;    // Shown by ps while blocked
@@ -153,6 +159,16 @@ void foreground_ctrl_c(unsigned char key, int always, struct msgq *typed);
 void task_yield(void);                // Let another ready task run
 void task_sleep(unsigned int ms);
 void task_exit(void);
+
+// Sleep until event->count isn't `seen` any more, or until the time is over. Returns 1 if the event
+// has happened. To miss nothing, read the count first, then look if there is something to
+// do, and if not, call this.
+int event_wait(event_t *event, unsigned int seen, unsigned int ms);
+
+// The event has happened: wake everyone who waits for it. Interrupt handlers can call this too. It
+// takes scheduler_lock, and the other one is for callers that have that.
+void event_signal(event_t *event);
+void event_signal_locked(event_t *event);
 
 // Kill task by ID. Returns 0 = killed, 1 = it holds a mutex and will die as
 // soon as it unlocks it, ERR_NO_TASK, or ERR_NOT_ALLOWED: the kernel's own or the caller.

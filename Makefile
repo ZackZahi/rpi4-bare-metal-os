@@ -33,6 +33,7 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/mailbox.o \
        $(BUILD_DIR)/screen.o \
        $(BUILD_DIR)/usb.o \
+       $(BUILD_DIR)/usb_net.o \
        $(BUILD_DIR)/dwc2.o \
        $(BUILD_DIR)/keyboard.o \
        $(BUILD_DIR)/font.o \
@@ -164,6 +165,14 @@ $(SDCARD):
 # What you type in QEMU's window goes to this keyboard
 USE_KEYBOARD = -device usb-kbd
 
+# A USB network adapter. QEMU plays a small network behind it, with the way to the internet. A
+# connection to port 8000 of your computer goes to port 8000 of the OS. If something else uses that
+# port already, `make run PORT=8001` takes that one on your computer, and `make run PORT=` none.
+PORT = 8000
+USE_NETWORK = -netdev user,id=net$(if $(PORT),$(comma)hostfwd=tcp:127.0.0.1:$(PORT)-:8000) \
+	-device usb-net,netdev=net
+comma = ,
+
 LOAD_PROGRAMS = -device loader,file=$(PROGRAMS_TAR),addr=$(PROGRAMS_TAR_ADDR),force-raw=on
 
 # The Pi has no clock that knows the date, so tell the kernel (see include/tar.h)
@@ -180,6 +189,7 @@ run: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		$(SET_DATE) \
 		$(USE_SDCARD) \
 		$(USE_KEYBOARD) \
+		$(USE_NETWORK) \
 		-serial mon:stdio
 
 debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
@@ -191,6 +201,7 @@ debug: $(TARGET) $(PROGRAMS_TAR) $(SDCARD)
 		$(SET_DATE) \
 		$(USE_SDCARD) \
 		$(USE_KEYBOARD) \
+		$(USE_NETWORK) \
 		-serial mon:stdio \
 		-S -s
 

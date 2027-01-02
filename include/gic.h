@@ -31,6 +31,7 @@ unsigned int gic_get_interrupt(void);
 #define GIC_SPURIOUS        1020
 #define GIC_TIMER           30      // Each core's own timer
 #define GIC_UART            153     // Serial port (shared interrupt 121 + 32)
+#define GIC_USB             105     // USB controller (73 + 32)
 
 // Signal end of interrupt
 void gic_end_interrupt(unsigned int ack);

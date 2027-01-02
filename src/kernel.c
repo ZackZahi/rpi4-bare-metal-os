@@ -14,6 +14,7 @@
 #include "monitor.h"
 #include "screen.h"
 #include "usb.h"
+#include "usb_host.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -35,6 +36,8 @@ unsigned long irq_handler_c(unsigned long sp) {
             tick |= timer_handle_irq();
         else if (GIC_INT_ID(ack) == GIC_UART)
             uart_handle_irq();
+        else if (GIC_INT_ID(ack) == GIC_USB)
+            usb_handle_irq();
         gic_end_interrupt(ack);
     }
 

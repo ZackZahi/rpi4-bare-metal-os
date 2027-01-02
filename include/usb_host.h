@@ -4,10 +4,12 @@
 // a driver for another controller only has to offer these functions.
 //
 // They are only for one task at a time: the kernel's own while the system starts, and then
-// the USB task. Most of them sleep.
+// the USB task. Most of them sleep. Only usb_handle_irq() is for the interrupt handler.
 
 #ifndef USB_HOST_H
 #define USB_HOST_H
+
+#include "task.h"
 
 // A device, as far as the controller has to know it
 typedef struct {
@@ -59,5 +61,25 @@ int usb_poll_open(const usb_target_t *device, unsigned int endpoint, unsigned in
 int usb_poll_read(int poll, void *data);
 void usb_poll_restart(int poll);    // After USB_STALL, once the endpoint works again
 void usb_poll_close(int poll);
+
+// Send or receive much data ("bulk transfers"). Unlike the other kinds, they happen on their own:
+// start one, do something else, and usb_event says when it is time to look how it went.
+// Returns a number for this endpoint of the device, or -1 if there are too many.
+int usb_bulk_open(const usb_target_t *device, unsigned int endpoint, int in,
+                  unsigned int packet_size);
+
+// buffer: where the data is or has to go. The controller uses it directly, so it has to be there until
+// the transfer has ended or is stopped, and be aligned to 64 bytes. To receive, size must be a
+// multiple of 64, and the transfer ends when the buffer is full or the device has
+// no more: with a packet that isn't full, or is empty.
+void usb_bulk_start(int bulk, void *buffer, unsigned int size);
+
+// Returns how many bytes it has moved, USB_NOTHING if it is still busy, or another error
+int usb_bulk_result(int bulk);
+void usb_bulk_restart(int bulk);    // After USB_STALL, once the endpoint works again
+void usb_bulk_close(int bulk);      // Also stops a transfer
+
+extern event_t usb_event;           // A bulk transfer has ended
+void usb_handle_irq(void);
 
 #endif // USB_HOST_H

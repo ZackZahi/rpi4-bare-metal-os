@@ -25,6 +25,8 @@
 //     back in, and an idle core gets an interrupt to pick it up right away.
 //   - Sleeping tasks are in a list sorted by wake-up time. Every core sets its
 //     timer to the first of those if that comes before its own tick.
+//   - A task can also sleep until an event happens (event_wait). It is in the list of sleeping
+//     tasks then, too, and whoever signals the event looks for it there.
 //   - An urgent task, such as the USB driver's, doesn't wait in line: when its sleep is
 //     over and no core is idle, the core that wakes it runs it at once. The task that
 //     was running there goes on right after it.
@@ -907,12 +909,13 @@ void task_yield(void) {
     irq_restore(flags);
 }
 
-// The caller holds scheduler_lock, taken with sched_lock(). It has been released
-// when this returns.
-static void sleep_until(unsigned long wake_time, const char *waiting_for) {
+// event: what else ends the sleep, or 0. The caller holds scheduler_lock, taken with
+// sched_lock(). It has been released when this returns.
+static void sleep_until(unsigned long wake_time, event_t *event, const char *waiting_for) {
     task_t *self = get_current_task();
 
     self->sleep_until = wake_time;
+    self->event = event;
     self->state = TASK_BLOCKED;
     self->waiting_for = waiting_for;
 
@@ -927,8 +930,35 @@ static void sleep_until(unsigned long wake_time, const char *waiting_for) {
 void task_sleep(unsigned int ms) {
     unsigned long wake_time = timer_get_ticks() + timer_ms_to_ticks(ms);
     unsigned long flags = sched_lock("task_sleep");
-    sleep_until(wake_time, sleep_reason);
+    sleep_until(wake_time, 0, sleep_reason);
     irq_restore(flags);
+}
+
+int event_wait(event_t *event, unsigned int seen, unsigned int ms) {
+    unsigned long wake_time = timer_get_ticks() + timer_ms_to_ticks(ms);
+    unsigned long flags = sched_lock("event_wait");
+    if (event->count == seen && ms > 0) sleep_until(wake_time, event, "event");
+    else                                spin_unlock(&scheduler_lock);
+    irq_restore(flags);
+    return event->count != seen;
+}
+
+void event_signal_locked(event_t *event) {
+    event->count++;
+    for (task_t *task = sleep_list.head, *next; task; task = next) {
+        next = task->next;
+        if (task->event != event) continue;
+        queue_remove(task);
+        sched_wake(task);
+    }
+    // If all cores are busy, an urgent task runs here, as soon as interrupts are on
+    if (urgent_needs_us()) gic_send_sgi(smp_core_id(), GIC_SGI_RESCHEDULE);
+}
+
+void event_signal(event_t *event) {
+    unsigned long flags = spin_lock_irqsave(&scheduler_lock);
+    event_signal_locked(event);
+    spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 void task_exit(void) {
@@ -1038,7 +1068,7 @@ process_end_t process_wait_foreground(void) {
         // return_keyboard() ends this sleep early. The time limit is for the two
         // things that don't wake us: a crash, and a full keyboard buffer.
         keyboard.waiter = get_current_task();
-        sleep_until(timer_get_ticks() + timer_ms_to_ticks(500), "program");
+        sleep_until(timer_get_ticks() + timer_ms_to_ticks(500), 0, "program");
         irq_restore(flags);
         uart_drop_stuck_input();
     }

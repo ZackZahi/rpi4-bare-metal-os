@@ -1,4 +1,4 @@
-// usb.h - USB devices: finds keyboards, also behind hubs
+// usb.h - USB devices: finds keyboards and network adapters, also behind hubs
 
 #ifndef USB_H
 #define USB_H

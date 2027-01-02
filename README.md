@@ -24,6 +24,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Interactive shell** — a user-mode program with pipes, output to files, scripts, wildcards, command history and tab completion. If it crashes, the kernel starts it again
 * ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
 * ✅ **USB keyboard** — types in the shell and in programs, next to the serial port. It can be plugged in at any time, also into a hub
+* ✅ **USB network adapter** — sends and receives Ethernet frames
 * ✅ **Clock** — files have dates. QEMU gets the time from your computer
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
@@ -70,9 +71,10 @@ rpi4-bare-metal-os/
 │       ├── mailbox.c       - Asks the firmware how much RAM there is, for clock rates and for a screen
 │       ├── screen.c        - Text and pictures on the HDMI port
 │       ├── font.c          - The letters for that
-│       ├── usb.c          - USB devices: hubs and keyboards
+│       ├── usb.c          - USB devices: hubs, keyboards and network adapters
 │       ├── dwc2.c         - USB controller driver
 │       ├── keyboard.c     - Turns the keys of a USB keyboard into characters
+│       ├── usb_net.c      - USB network adapters
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
@@ -112,6 +114,8 @@ rpi4-bare-metal-os/
 │   ├── font.h
 │   ├── usb.h
 │   ├── usb_host.h
+│   ├── usb_net.h
+│   ├── ethernet.h         - What a driver for a network adapter offers
 │   ├── keyboard.h
 │   ├── mmu.h
 │   ├── vm.h
@@ -184,8 +188,8 @@ Unpacking programs.tar...
   413 files
 Looking for an SD card...
   In /sd: 62 MB free of 62 MB
-Looking for a USB keyboard...
-  1 found
+Looking for USB devices...
+  Found 1 keyboard and a network adapter
 
 Ready!
 Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
@@ -196,6 +200,14 @@ rpi4:/> _
 Press `Ctrl+A` then `X` in the terminal to exit QEMU.
 
 QEMU also opens a window. That is the screen, and it shows the same text. You can type in the terminal, which is the serial port, or click on the window and type there, which is a USB keyboard.
+
+## Network
+
+`make run` also gives QEMU a USB network adapter. QEMU makes a small network for it, with your computer as the router.
+
+* **On a Pi 4**, the driver is for an adapter on the USB-C port, like the [USB keyboard](#usb-keyboard). Together they need a hub. The adapter has to know the standard "CDC Ethernet" (ECM). It hasn't been tried on a real board yet. There is no driver for the Pi's own network port: that is another chip, which QEMU doesn't have. It would have to offer the functions in `include/ethernet.h`
+* **Ports** — port 8000 of your computer leads to port 8000 in the OS. If something else uses that on your computer, QEMU doesn't start. Then use another one: `make run PORT=8001`, or `make run PORT=` for none
+* **Unplugging** — in QEMU's own console, `device_del` for the network adapter can crash QEMU, if something is on its way at that moment
 
 ## The Screen
 
@@ -485,7 +497,8 @@ A task that has to wait calls `sched_switch()` (`vectors.S`), which saves its re
 
 * **Sleep** — sleeping tasks are in a list sorted by wake-up time. Cores set their timer to the first one if it comes before their next 100ms tick
 * **Wake-up** — the task goes in the ready queue, and an idle core gets an interrupt (GIC SGI 0) to pick it up. If all 4 cores are busy, it waits its turn like any other ready task
-* **Urgent tasks** — a driver's task can be marked as urgent. When its sleep is over and all cores are busy, it interrupts a task for a moment. Only the USB driver uses that, so that no key press is missed
+* **Urgent tasks** — a driver's task can be marked as urgent. When its sleep is over and all cores are busy, it interrupts a task for a moment. Only drivers use that, so that no key press is missed
+* **Events** — `event_wait()` sleeps until `event_signal()` or for some time. An event counts how often it was signalled, so nothing that happens between looking and sleeping is lost. Interrupt handlers can signal one
 * **Mutex** — `mutex_lock()` / `mutex_unlock()`. Waiting tasks get it in the order they asked. A task that is killed while it has a mutex locked keeps running until it unlocks it
 * **Message queue** — `msgq_send()` waits while the queue is full, `msgq_receive()` while it is empty
 * **Ctrl+C** — while a program has the keyboard, the interrupt handler kills it directly, so it works even if the program never reads a key. If you press it just after Enter, before the shell has started the program, the program is stopped as soon as it is created
@@ -554,7 +567,11 @@ Three parts work on top of each other:
 2. **usb.c** finds out what is connected, gives each device an address, and does the same for what is behind a hub. It switches on hubs and keyboards, and leaves everything else alone
 3. **keyboard.c** gets a list of the keys that are down, and compares it with the one before. What is new becomes a character. It goes through the same queue as a byte from the serial port, so the rest of the OS sees no difference
 
-A kernel task does this. It asks the keyboards for news 100 times per second, because USB devices can't speak up by themselves.
+4. **usb_net.c** sends and receives network frames. It has a ring of 64 buffers for each direction, which the controller reads and writes directly. Other parts of the OS use it through `ethernet.h`
+
+A kernel task does this. It asks the keyboards for news 100 times per second, because USB devices can't speak up by themselves. For frames that would be too slow, so there the controller asks the adapter all the time, and raises an interrupt (GIC 105) when a frame has arrived or is sent.
+
+QEMU only sends 250KB per second if a frame goes in a transfer of its real size. So for QEMU's adapter, the driver makes frames a little longer than they should be, which is 40 times faster.
 
 ### The SD Card
 

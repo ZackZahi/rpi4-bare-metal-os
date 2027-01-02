@@ -1,15 +1,19 @@
-// usb.c - USB devices: finds keyboards, also behind hubs (see usb.h)
+// usb.c - USB devices: finds keyboards and network adapters, also behind hubs (see usb.h)
 //
 // A new device listens to address 0. We ask what it is, give it an address of its own, and
 // choose its "configuration", which switches it on. Hubs are devices too. They tell us when
 // something changes at one of their ports, and then we do the same with what is there.
 //
 // The USB task does all of this. It is urgent (task.h), because many keyboards only know
-// which keys are down right now: if we come too late, a short key press is lost.
+// which keys are down right now: if we come too late, a short key press is lost. It looks at keyboards
+// and hubs 100 times per second. The frames of a network adapter don't wait for that: the
+// controller's interrupt wakes the task, and so does whoever has a frame to send.
 
 #include "usb.h"
 #include "usb_host.h"
 #include "keyboard.h"
+#include "usb_net.h"
+#include "ethernet.h"
 #include "task.h"
 #include "timer.h"
 #include "uart.h"
@@ -17,6 +21,7 @@
 #define MAX_DEVICES     16
 #define MAX_DEPTH       6       // Hubs behind hubs: more isn't allowed
 #define MAX_ERRORS      5       // In a row. Then we start again with the device.
+#define MAX_CONFIGS     4       // Nearly all devices have one, network adapters often more
 #define MAX_NEWS        16      // In one go
 #define BUSY_MS         10      // How often we ask for news
 #define IDLE_MS         100     // The same if nothing is connected
@@ -55,7 +60,7 @@
 #define HUB_ENABLE_CHANGED  (1u << 17)
 #define HUB_RESET_CHANGED   (1u << 20)
 
-typedef enum { KIND_NONE, KIND_OTHER, KIND_KEYBOARD, KIND_HUB } kind_t;
+typedef enum { KIND_NONE, KIND_OTHER, KIND_KEYBOARD, KIND_HUB, KIND_NETWORK } kind_t;
 
 typedef struct device {
     kind_t kind;                // KIND_NONE: this entry is free
@@ -65,7 +70,7 @@ typedef struct device {
     unsigned int depth;
     unsigned int vendor, product;
 
-    // For keyboards and hubs
+    // For keyboards and hubs. A network adapter also has an endpoint for news: its cable.
     unsigned int interface;
     unsigned int endpoint;
     int poll;                   // From usb_poll_open(), or -1
@@ -73,6 +78,8 @@ typedef struct device {
 
     keyboard_t keyboard;
     unsigned char lights;       // What we last told the keyboard
+
+    usb_net_t net;
 
     unsigned int ports;         // Of a hub
     unsigned int changed;       // One bit for each port that we have to look at
@@ -133,6 +140,13 @@ static int start_hub(device_t *hub) {
 
 // ---- Coming and going ----
 
+static void let_go(device_t *device) {
+    if (device->poll >= 0) usb_poll_close(device->poll);
+    if (device->kind == KIND_KEYBOARD) keyboard_gone(&device->keyboard);
+    if (device->kind == KIND_NETWORK) usb_net_gone();
+    device->kind = KIND_NONE;
+}
+
 static void remove_device(device_t *device) {
     // Those behind it first
     for (int depth = MAX_DEPTH; depth > (int)device->depth; depth--)
@@ -141,14 +155,9 @@ static void remove_device(device_t *device) {
             if (other->kind == KIND_NONE || other->depth != depth) continue;
             device_t *up = other;
             while (up && up != device) up = up->hub;
-            if (!up) continue;
-            if (other->poll >= 0) usb_poll_close(other->poll);
-            if (other->kind == KIND_KEYBOARD) keyboard_gone(&other->keyboard);
-            other->kind = KIND_NONE;
+            if (up) let_go(other);
         }
-    if (device->poll >= 0) usb_poll_close(device->poll);
-    if (device->kind == KIND_KEYBOARD) keyboard_gone(&device->keyboard);
-    device->kind = KIND_NONE;
+    let_go(device);
 }
 
 // Look for a keyboard in the description of a configuration, or for a hub. Fills in the
@@ -193,17 +202,27 @@ static int set_up_device(device_t *device) {
     device->vendor = data[8] | data[9] << 8;
     device->product = data[10] | data[11] << 8;
 
-    // Only the first configuration. Nearly all devices have just one.
-    if (request(device, GET_DESCRIPTOR, DESCRIPTOR_CONFIG << 8, 0, data, 9) != 9) return -1;
-    unsigned int size = data[2] | data[3] << 8;
-    unsigned int configuration = data[5];
-    if (size < 9) return -1;
-    if (size > sizeof(data)) size = sizeof(data);
-    int got = request(device, GET_DESCRIPTOR, DESCRIPTOR_CONFIG << 8, 0, data, size);
-    if (got < 9) return -1;
-
-    unsigned int report_size = find_interface(device, data, got);
-    if (!report_size) return 0;     // We can't use it, so it stays switched off
+    // A device can offer several configurations, and we choose the first one that we know. Network
+    // adapters use that: one is for Windows, and another one is the standard.
+    unsigned int configs = data[17] < MAX_CONFIGS ? data[17] : MAX_CONFIGS;
+    unsigned int configuration = 0, report_size = 0;
+    for (unsigned int i = 0; i < configs && device->kind == KIND_OTHER; i++) {
+        unsigned int which = DESCRIPTOR_CONFIG << 8 | i;
+        if (request(device, GET_DESCRIPTOR, which, 0, data, 9) != 9) return -1;
+        unsigned int size = data[2] | data[3] << 8;
+        configuration = data[5];
+        if (size < 9) return -1;
+        if (size > sizeof(data)) size = sizeof(data);
+        int got = request(device, GET_DESCRIPTOR, which, 0, data, size);
+        if (got < 9) return -1;
+        report_size = find_interface(device, data, got);
+        if (device->kind == KIND_OTHER && usb_net_find(&device->net, data, got)) {
+            device->kind = KIND_NETWORK;
+            device->endpoint = device->net.status;
+            report_size = device->net.status_size;
+        }
+    }
+    if (device->kind == KIND_OTHER) return 0;   // We can't use it, so it stays switched off
     if (device->kind == KIND_HUB && device->depth >= MAX_DEPTH) {
         device->kind = KIND_OTHER;
         return 0;
@@ -216,11 +235,20 @@ static int set_up_device(device_t *device) {
         request(device, KEYBOARD_SET_IDLE, 0, device->interface, 0, 0);     // Only tell changes
         keyboard_reset(&device->keyboard);
         device->lights = 0xFF;      // Unknown
+    } else if (device->kind == KIND_NETWORK) {
+        ethernet_status_t status;
+        ethernet_status(&status);
+        if (status.adapter) {       // We only use one of them
+            device->kind = KIND_OTHER;
+            return 0;
+        }
+        if (usb_net_start(&device->net, &device->target) != 0) return -1;
+        if (!device->endpoint) return 0;
     } else if (start_hub(device) != 0) {
         return -1;
     }
     device->poll = usb_poll_open(&device->target, device->endpoint, report_size);
-    if (device->poll < 0) device->kind = KIND_OTHER;    // Too many of them
+    if (device->poll < 0 && device->kind != KIND_NETWORK) device->kind = KIND_OTHER;  // Too many
     return 0;
 }
 
@@ -273,6 +301,13 @@ static void check_hub_port(device_t *hub, unsigned int port) {
 
 // ---- The task ----
 
+// A device doesn't answer. Most likely it was just unplugged. If it is still there, start again with it.
+static void give_up(device_t *device) {
+    device->errors = MAX_ERRORS;
+    if (device->hub) device->hub->changed |= 1u << device->port;
+    else             port_done = 0;
+}
+
 // Returns 1 if there can be more.
 static int handle_news(device_t *device) {
     unsigned char data[USB_MAX_REPORT];
@@ -289,6 +324,9 @@ static int handle_news(device_t *device) {
         device->errors = 0;
         if (device->kind == KIND_KEYBOARD) {
             keyboard_report(&device->keyboard, data, size);
+        } else if (device->kind == KIND_NETWORK) {
+            usb_net_status(data, size);
+            return 0;       // Some say the same thing again and again
         } else {
             unsigned int changed = 0;
             for (int i = 0; i < size && i < 4; i++) changed |= (unsigned int)data[i] << (i * 8);
@@ -297,10 +335,16 @@ static int handle_news(device_t *device) {
     }
 
     if (device->errors < MAX_ERRORS) return size >= 0;
-    // Most likely it was just unplugged. If it is still there, start again with it.
-    if (device->hub) device->hub->changed |= 1u << device->port;
-    else             port_done = 0;
+    give_up(device);
     return 0;
+}
+
+// Send and receive frames
+static void update_network(void) {
+    if (usb_net_work() == 0) return;
+    usb_net_gone();
+    for (int i = 0; i < MAX_DEVICES; i++)
+        if (devices[i].kind == KIND_NETWORK) give_up(&devices[i]);
 }
 
 // Handle everything that has changed. Returns 1 if something had.
@@ -322,7 +366,7 @@ static int update(void) {
     int busy = 0;
     for (int i = 0; i < MAX_DEVICES; i++) {
         device_t *device = &devices[i];
-        if (device->kind != KIND_KEYBOARD && device->kind != KIND_HUB) continue;
+        if (device->kind == KIND_NONE || device->poll < 0) continue;
         // QEMU's keyboard has a queue, and can answer several times at once
         for (int n = 0; n < MAX_NEWS && handle_news(device); n++) { }
         if (device->kind == KIND_KEYBOARD && device->lights != keyboard_lights()) {
@@ -354,17 +398,24 @@ static int count_devices(kind_t kind) {
 }
 
 static void usb_loop(void) {
+    unsigned long next = 0;             // When to ask for news again
     while (1) {
-        if (update()) continue;
-        keyboard_tick();
-        int polled = count_devices(KIND_KEYBOARD) + count_devices(KIND_HUB);
-        task_sleep(polled ? BUSY_MS : IDLE_MS);
+        unsigned int seen = usb_event.count;
+        update_network();
+        unsigned long now = timer_get_us();
+        if (now >= next) {
+            if (update()) continue;
+            keyboard_tick();
+            now = timer_get_us();
+            next = now + (count_devices(KIND_NONE) < MAX_DEVICES ? BUSY_MS : IDLE_MS) * 1000;
+        }
+        event_wait(&usb_event, seen, (next - now + 999) / 1000);
     }
 }
 
 void usb_init(void) {
     static task_t task;
-    uart_puts("Looking for a USB keyboard...\n  ");
+    uart_puts("Looking for USB devices...\n  ");
     if (usb_host_init() != 0) {
         uart_puts("No USB controller that works\n");
         return;
@@ -377,11 +428,17 @@ void usb_init(void) {
     while (update() && timer_get_us() - start < 5000000) { }
 
     int keyboards = count_devices(KIND_KEYBOARD);
-    if (keyboards == 0) {
-        uart_puts("None yet. You can plug it in later\n");
+    int network = count_devices(KIND_NETWORK);
+    if (keyboards + network == 0) {
+        uart_puts("No keyboard or network adapter yet. You can plug them in later\n");
     } else {
-        uart_put_dec(keyboards);
-        uart_puts(" found\n");
+        uart_puts("Found ");
+        if (keyboards) {
+            uart_put_dec(keyboards);
+            uart_puts(keyboards == 1 ? " keyboard" : " keyboards");
+        }
+        if (network) uart_puts(keyboards ? " and a network adapter" : "a network adapter");
+        uart_puts("\n");
     }
     task.urgent = 1;
     task_start_service(&task, usb_loop, "usb");
@@ -394,8 +451,27 @@ static void put_id(unsigned int id) {
     for (int shift = 12; shift >= 0; shift -= 4) uart_putc(digits[(id >> shift) & 0xF]);
 }
 
+static void print_network(void) {
+    static const char digits[] = "0123456789abcdef";
+    ethernet_status_t status;
+    ethernet_status(&status);
+    uart_puts("  Address ");
+    for (int i = 0; i < 6; i++) {
+        if (i) uart_putc(':');
+        uart_putc(digits[status.mac[i] >> 4]);
+        uart_putc(digits[status.mac[i] & 15]);
+    }
+    uart_puts(status.link ? ", received " : ", no cable, received ");
+    uart_put_dec(status.received);
+    uart_puts(" frames, sent ");
+    uart_put_dec(status.sent);
+    uart_puts(", errors ");
+    uart_put_dec(status.errors);
+    uart_puts("\n");
+}
+
 void usb_print_devices(void) {
-    static const char *const names[] = { "", "other (no driver)", "keyboard", "hub" };
+    static const char *const names[] = { "", "other (no driver)", "keyboard", "hub", "network adapter" };
     int count = 0;
     if (!controller_works) {
         uart_puts("No USB controller that works\n");
@@ -420,6 +496,7 @@ void usb_print_devices(void) {
             uart_put_dec(device->hub - devices + 1);
         }
         uart_puts("\n");
+        if (device->kind == KIND_NETWORK) print_network();
     }
     if (!count) uart_puts("Nothing is connected\n");
 }
