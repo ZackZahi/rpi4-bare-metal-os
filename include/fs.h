@@ -90,6 +90,7 @@ long fs_load(const char *path, void **data);
 #define FS_MAX_FDS      (FD_FILES + FS_MAX_OPEN)
 
 struct pipe;
+struct socket;
 
 // An open file or folder, one end of a pipe, or a device. Several processes can have the same one, and
 // then they share the offset: what they write comes one after the other.
@@ -97,7 +98,8 @@ typedef struct fs_file {
     unsigned int users;         // How many tables it is in
     fs_node_t *node;            // The file or folder, or 0
     struct pipe *pipe;
-    int device;                 // If it is neither: KIND_SERIAL or KIND_NULL
+    struct socket *socket;
+    int device;                 // If it is none of these: KIND_SERIAL or KIND_NULL
     unsigned long offset;       // Where the next read or write starts
     unsigned int flags;         // OPEN_... from syscall.h
 } fs_file_t;
@@ -136,6 +138,9 @@ int fs_copy_fd(int fd, int to, int exact);
 // Create a pipe for the current process. fds gets the number of the end to read
 // from, and then the one to write to. Returns 0, or an error.
 int fs_open_pipe(int fds[2]);
+
+// Add a socket to the open files of the current process. Returns its number, or an error.
+int fs_open_socket(struct socket *socket);
 
 void fs_close(fs_file_t *file);
 

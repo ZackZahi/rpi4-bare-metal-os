@@ -25,7 +25,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
 * ✅ **USB keyboard** — types in the shell and in programs, next to the serial port. It can be plugged in at any time, also into a hub
 * ✅ **USB network adapter** — sends and receives Ethernet frames
-* ✅ **TCP/IP** — gets an address from the network (DHCP) and answers `ping`, with the library lwIP
+* ✅ **Network** — TCP/IP with the library lwIP, an address from DHCP, and sockets for programs in C and Python. Python's web server runs on it
 * ✅ **Clock** — files have dates. QEMU gets the time from your computer
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
@@ -79,6 +79,7 @@ rpi4-bare-metal-os/
 │       ├── keyboard.c     - Turns the keys of a USB keyboard into characters
 │       ├── usb_net.c      - USB network adapters
 │       ├── net.c          - The network: gives frames to lwIP, and gets an address
+│       ├── socket.c       - Sockets for programs
 │       ├── net_none.c     - Instead of that, for `make NETWORK=no`
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
@@ -121,7 +122,7 @@ rpi4-bare-metal-os/
 │   ├── usb_host.h
 │   ├── usb_net.h
 │   ├── ethernet.h         - What a driver for a network adapter offers
-│   ├── net.h, net_lock.h
+│   ├── net.h, net_lock.h, socket.h
 │   ├── keyboard.h
 │   ├── mmu.h
 │   ├── vm.h
@@ -133,7 +134,7 @@ rpi4-bare-metal-os/
 │   ├── pipe.h
 │   ├── tar.h
 │   └── smp.h
-├── programs/               - Programs that use the whole C library: tree.c, libctest.c
+├── programs/               - Programs that use the whole C library: ping.c, get.c, tree.c, libctest.c
 ├── libc/
 │   ├── libc.mk             - Gets and builds musl, in libc/build/
 │   ├── port/               - What musl needs for this OS. These files go over musl's own
@@ -141,7 +142,9 @@ rpi4-bare-metal-os/
 │   └── program.ld          - Linker script for programs with the C library
 ├── net/
 │   ├── lwip.mk             - Gets and builds lwIP, in net/build/
-│   └── port/               - Which parts of it we use, and what it needs from this OS
+│   ├── port/               - Which parts of it we use, and what it needs from this OS
+│   ├── patches/            - A correction in lwIP
+│   └── etc/                - /etc/hosts and /etc/services
 ├── vim/
 │   ├── vim.mk              - Gets and builds vim, in vim/build/
 │   ├── port/, patches/     - What vim needs for this OS
@@ -230,6 +233,22 @@ Name server   10.0.2.3
 If the adapter is plugged in later, it gets an address then. With `make run`, your computer can't `ping` that address, because the network is inside QEMU.
 
 
+`ping` and `get` try it out. 10.0.2.2 is your computer:
+
+```
+rpi4:/> ping 10.0.2.2
+rpi4:/> get http://example.com/
+rpi4:/> get http://10.0.2.2:9000/photo.jpg /sd/photo.jpg
+```
+
+And this is a web server in the OS. Open http://localhost:8000 in the browser of your computer to see the files in the folder:
+
+```
+rpi4:/> cd /sd
+rpi4:/sd> python -m http.server
+```
+
+* **Only IPv4**, and no encryption, so `https://` doesn't work
 * **On a Pi 4**, the driver is for an adapter on the USB-C port, like the [USB keyboard](#usb-keyboard). Together they need a hub. The adapter has to know the standard "CDC Ethernet" (ECM). It hasn't been tried on a real board yet. There is no driver for the Pi's own network port: that is another chip, which QEMU doesn't have. It would have to offer the functions in `include/ethernet.h`
 * **Ports** — port 8000 of your computer leads to port 8000 in the OS. If something else uses that on your computer, QEMU doesn't start. Then use another one: `make run PORT=8001`, or `make run PORT=` for none
 * **Unplugging** — in QEMU's own console, `device_del` for the network adapter can crash QEMU, if something is on its way at that moment
@@ -299,14 +318,15 @@ rpi4:/> python /sd/hello.py
 ```
 
 * **At the prompt** — the arrow keys edit and go back to earlier lines, `Tab` completes names, and `Ctrl+C` stops what runs. Earlier lines are kept in `/sd/.python_history`
-* **Your own modules** — `import` looks in the folder of the program first, and then in `/sd/.local/lib/python3.15/site-packages`. Packages that are only Python work if you copy them there. There is no `pip`, because there is no network
+* **Your own modules** — `import` looks in the folder of the program first, and then in `/sd/.local/lib/python3.15/site-packages`. Packages that are only Python work if you copy them there. There is no `pip`, because that needs `https`
 * **Other programs** — `subprocess` and `os.system()` work. With `shell=True` you get the shell of this OS
-* **asyncio** works, also for starting programs
+* **asyncio** works, also for starting programs and for the network
+* **The network** — `socket`, `urllib`, `http` and `socketserver` work. `python -m http.server` is a web server, see [Network](#network)
 
 What doesn't work:
 
-* **Threads** — `threading` can be imported, but starting a thread gives `RuntimeError: can't start new thread`. So `ThreadPoolExecutor`, `asyncio.to_thread()` and `python -m asyncio` don't work, and neither do `multiprocessing` and `os.fork()`
-* **The network** — there is none: no sockets, `urllib`, `http`, `ssl` or `pip`
+* **Threads** — `threading` can be imported, but starting a thread gives `RuntimeError: can't start new thread`. So `ThreadPoolExecutor` and `python -m asyncio` don't work, and neither do `multiprocessing` and `os.fork()`. `asyncio.to_thread()` works, but everything else waits until it is done. Servers that would start a thread for each request, such as `ThreadingHTTPServer`, do one after the other
+* **Encryption** — there is no `ssl`, so no `https://` and no `pip`. There is no IPv6 either, and no `AF_UNIX` except for `socket.socketpair()`
 * **Packages with C code** — programs can't load libraries while they run, so there is no NumPy and no `ctypes`. What Python needs is built into `python` itself (`python/port/Modules/config.c`)
 * **Modules that need other libraries** — `sqlite3`, `curses`, `readline`, `bz2`, `lzma`, `compression.zstd`, `tkinter`, `turtle`, IDLE, `venv` and `ensurepip` are left out. `zlib`, `gzip` and `zipfile` are there
 * **Files** — no links, permissions or owners. `mmap` can read a file, but not write to it: use `access=mmap.ACCESS_READ` or `ACCESS_COPY`
@@ -403,10 +423,17 @@ There are no variables, `if` or loops yet.
 | `date [YEAR-MONTH-DAY HOUR:MINUTE]` | Show the date and time, or set them, in UTC |
 | `mem` | Memory statistics |
 | `disk` | How much room there is on the SD card |
-| `net` | The address, the adapter, and how much it has sent and received |
 | `cpus` | What each core is doing |
 | `top` | Live list of tasks (any key to stop) |
 | `sh` | Another shell inside this one, until `exit` |
+
+### Network
+
+| Program | Description |
+|---------|-------------|
+| `net` | The address, the adapter, and how much it has sent and received |
+| `ping [-c COUNT] [-i SECONDS] [-s SIZE] HOST` | See if another computer answers, and how fast |
+| `get URL [FILE]` | Download something and show it, or save it in a file |
 
 ### To Try
 
@@ -426,7 +453,7 @@ There are no variables, `if` or loops yet.
 | `bounce` | Balls on the screen, until you press a key |
 | `heaptest [ROUNDS]` | Test `malloc()`, `realloc()` and `free()` with random sizes |
 | `calc 'SUM'` | Calculator, such as `calc '2 * (sin(0.5) + 1.25)'`. It knows `+ - * / ( ) pi sqrt sin cos exp log` |
-| `libctest` | Test the C library. `libctest keys` and `libctest ctrlc` are for the keyboard |
+| `libctest` | Test the C library. `libctest network` is only the part for the network. `libctest keys` and `libctest ctrlc` are for the keyboard |
 | `floattest [PROGRAMS [SECONDS]]` | Test that programs don't change each other's floating point numbers |
 
 ### The Kernel's Own Console
@@ -606,6 +633,9 @@ QEMU only sends 250KB per second if a frame goes in a transfer of its real size.
 * **One lock** — lwIP is made for one thread. `net_lock()` is a mutex, and everything that uses lwIP is between that and `net_unlock()`
 * **The "net" task** — takes the frames that `ethernet.h` has, gives them to lwIP, and lets it do what is due, such as sending something again. It is an urgent task, so `ping` gets an answer within milliseconds even if all cores are busy
 * **Names** — the servers that turn names into addresses come from DHCP too. They are written to `/etc/resolv.conf`, where C libraries look for them
+* **Sockets** — `socket.c` keeps what arrives until the program reads it. For TCP that is a ring of 64KB, and the other side only sends as much as there is room. The program has a number for a socket, like for a file or a pipe
+* **System calls** — those for sockets never wait. They return `ERR_WAIT`, and `wait_change()` sleeps until something has happened to a pipe, a socket or the keyboard. The C library makes `recv()`, `select()`, `poll()` and so on out of that, in `libc/port/src/rpi4os/socket.c`
+* **Ending** — if a program ends or is stopped, lwIP still sends what the program has written, and then closes the connection
 
 ### The SD Card
 
@@ -649,7 +679,7 @@ The file isn't trusted: a broken one, or one for another processor, gives an err
 
 ### The C Library
 
-There are two libraries for programs. The one in `user/` is small and made for this OS. The other one is [musl](https://musl.libc.org) 1.2.6 (MIT license), a complete C library with everything that C programs for Unix expect: `stdio.h`, `math.h`, `time.h`, `regex.h`, `termios.h`, `dirent.h` and so on.
+There are two libraries for programs. The one in `user/` is small and made for this OS. The other one is [musl](https://musl.libc.org) 1.2.6 (MIT license), a complete C library with everything that C programs for Unix expect: `stdio.h`, `math.h`, `time.h`, `regex.h`, `termios.h`, `dirent.h`, `sys/socket.h` and so on.
 
 musl is made for Linux. Every time it wants something from the kernel, it uses a Linux system call. Here that is a function, `__rpi4os_syscall()` in `libc/port/src/rpi4os/syscall.c`. It does the same thing with the system calls of this OS. So the kernel knows nothing about Linux.
 
@@ -670,7 +700,8 @@ What is different from Linux:
 * **Environment** — what the shell starts always has the same variables: `PATH`, `HOME`, `TERM` and `TMPDIR`. A program can change its own, and what it starts gets those, also if there is a shell in between
 * **Signals** — a program can send them to itself, and handle Ctrl+C as `SIGINT`. That also works while the program only calculates. Ctrl+\\ always stops it
 * **Terminal** — `tcsetattr()` works, also for single keys without echo. The size of the window is what both the terminal on the serial port and the screen on HDMI have room for. The library asks the terminal where its cursor is after moving it far away. `TERM` is `xterm-256color`
-* **Not there** — threads, sockets, links, users, permissions and shared libraries. Functions for them return an error
+* **Network** — sockets for TCP, UDP and `ping`, only with IPv4. `getaddrinfo()` asks `/etc/hosts` and then the name server
+* **Not there** — threads, links, users, permissions and shared libraries. Functions for them return an error
 * **Timers and signals** — `Ctrl+C` handlers work, `signal.alarm()` and `setitimer()` are not there. `os.kill()` stops another program, whatever the signal is
 * **Random numbers** — `getrandom()` uses the clock. That is enough for games, but not for passwords
 

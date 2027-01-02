@@ -3,8 +3,10 @@
 // libctest: everything that needs no keyboard. Also on the SD card, if there is one.
 // libctest keys: read keys without Enter, until q
 // libctest ctrlc: a handler for Ctrl+C
+// libctest network: only that part
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +14,10 @@
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <regex.h>
@@ -24,8 +30,10 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -439,6 +447,268 @@ static void test_time_and_signals(void) {
 
 // ---- With the keyboard ----
 
+// ---- The network, with connections from this system to itself ----
+
+static struct sockaddr_in local(int port) {
+    return (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port),
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+}
+
+#define ADDRESS(in) (struct sockaddr *)&(in), sizeof(in)
+
+static int port_of(int fd) {
+    struct sockaddr_in in;
+    socklen_t size = sizeof(in);
+    return getsockname(fd, (struct sockaddr *)&in, &size) == 0 ? ntohs(in.sin_port) : -1;
+}
+
+static int get_number(int fd, int level, int name) {
+    int number = -1;
+    socklen_t size = sizeof(number);
+    return getsockopt(fd, level, name, &number, &size) == 0 && size == sizeof(number) ? number : -1;
+}
+
+static int ready(int fd, int events, int ms) {
+    struct pollfd p = { .fd = fd, .events = events };
+    return poll(&p, 1, ms) == 1 ? p.revents : 0;
+}
+
+static void test_tcp(void) {
+    char buf[300];
+    int one = 1;
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listener >= 0);
+    struct stat st;
+    CHECK(fstat(listener, &st) == 0 && S_ISSOCK(st.st_mode));
+    FAILS(lseek(listener, 0, SEEK_CUR), ESPIPE);
+    FAILS(accept(listener, NULL, NULL), EINVAL);
+    FAILS(recv(listener, buf, 1, 0), ENOTCONN);
+    CHECK(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+    CHECK(get_number(listener, SOL_SOCKET, SO_REUSEADDR) == 1);
+    struct sockaddr_in to = local(0), from;
+    CHECK(bind(listener, ADDRESS(to)) == 0);
+    FAILS(bind(listener, ADDRESS(to)), EINVAL);
+    CHECK(listen(listener, 5) == 0);
+    CHECK(get_number(listener, SOL_SOCKET, SO_ACCEPTCONN) == 1);
+    int port = port_of(listener);
+    CHECK(port > 0);
+    to = local(port);
+
+    int second = socket(AF_INET, SOCK_STREAM, 0);
+    FAILS(bind(second, ADDRESS(to)), EADDRINUSE);
+    struct sockaddr_in strange = to;
+    strange.sin_addr.s_addr = inet_addr("203.0.113.5");
+    FAILS(bind(second, ADDRESS(strange)), EADDRNOTAVAIL);
+    close(second);
+
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(client, ADDRESS(to)) == 0);
+    FAILS(connect(client, ADDRESS(to)), EISCONN);
+    CHECK(ready(listener, POLLIN, 1000) == POLLIN);
+    socklen_t size = sizeof(from);
+    int server = accept4(listener, (struct sockaddr *)&from, &size, SOCK_CLOEXEC);
+    CHECK(server >= 0 && size == sizeof(from));
+    CHECK(ntohs(from.sin_port) == port_of(client) && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    size = sizeof(from);
+    CHECK(getpeername(client, (struct sockaddr *)&from, &size) == 0 && ntohs(from.sin_port) == port);
+    CHECK(fcntl(server, F_GETFD) == FD_CLOEXEC);
+
+    CHECK(ready(server, POLLIN | POLLOUT, 0) == POLLOUT);
+    FAILS(recv(server, buf, 10, MSG_DONTWAIT), EAGAIN);
+    CHECK(send(client, "hello", 5, 0) == 5);
+    CHECK(ready(server, POLLIN, 1000) == POLLIN);
+    CHECK(recv(server, buf, 3, MSG_PEEK) == 3 && memcmp(buf, "hel", 3) == 0);
+    int waiting = 0;
+    CHECK(ioctl(server, FIONREAD, &waiting) == 0 && waiting == 5);
+    CHECK(read(server, buf, sizeof(buf)) == 5 && memcmp(buf, "hello", 5) == 0);
+
+    struct iovec pieces[3] = { { "ab", 2 }, { "", 0 }, { "cde", 3 } };
+    CHECK(writev(server, pieces, 3) == 5);
+    char a[2], b[10];
+    struct iovec parts[2] = { { a, 2 }, { b, 10 } };
+    CHECK(ready(client, POLLIN, 1000) && readv(client, parts, 2) == 5 && a[1] == 'b' && b[2] == 'e');
+
+    struct timeval tv = { 0, 50000 };
+    CHECK(setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    FAILS(recv(client, buf, 1, 0), EAGAIN);
+    CHECK(setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+    CHECK(get_number(client, IPPROTO_TCP, TCP_NODELAY) == 1);
+    CHECK(get_number(client, SOL_SOCKET, SO_TYPE) == SOCK_STREAM);
+    CHECK(get_number(client, SOL_SOCKET, SO_ERROR) == 0);
+    FAILS(setsockopt(client, SOL_SOCKET, 9999, &one, sizeof(one)), ENOPROTOOPT);
+
+    // More than fits, in both directions at once
+    static unsigned char out[300000], in[2][300000];
+    for (size_t i = 0; i < sizeof(out); i++) out[i] = i * 31 >> 3;
+    size_t sent[2] = { 0 }, got[2] = { 0 };
+    int fds[2] = { client, server };
+    for (int i = 0; i < 2; i++) CHECK(fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
+    FAILS(read(client, buf, 1), EAGAIN);
+    for (int rounds = 0; rounds < 100000 && (got[0] < sizeof(out) || got[1] < sizeof(out)); rounds++) {
+        struct pollfd p[2];
+        for (int i = 0; i < 2; i++)
+            p[i] = (struct pollfd){ fds[i], POLLIN | (sent[i] < sizeof(out) ? POLLOUT : 0), 0 };
+        if (poll(p, 2, 3000) <= 0) break;
+        for (int i = 0; i < 2; i++) {
+            ssize_t n;
+            if (p[i].revents & POLLOUT && (n = write(fds[i], out + sent[i], sizeof(out) - sent[i])) > 0)
+                sent[i] += n;
+            if (p[i].revents & POLLIN && (n = read(fds[i], in[i] + got[i], sizeof(out) - got[i])) > 0)
+                got[i] += n;
+        }
+    }
+    CHECK(got[0] == sizeof(out) && memcmp(in[0], out, sizeof(out)) == 0);
+    CHECK(got[1] == sizeof(out) && memcmp(in[1], out, sizeof(out)) == 0);
+    for (int i = 0; i < 2; i++) CHECK(fcntl(fds[i], F_SETFL, 0) == 0);
+
+    // The end of one direction
+    CHECK(send(client, "last", 4, 0) == 4 && shutdown(client, SHUT_WR) == 0);
+    CHECK(recv(server, buf, 100, MSG_WAITALL) == 4);
+    CHECK(read(server, buf, 1) == 0);
+    CHECK(write(server, "answer", 6) == 6);
+    CHECK(read(client, buf, 100) == 6);
+    signals = 0;
+    signal(SIGPIPE, count_signal);
+    FAILS(write(client, "x", 1), EPIPE);
+    CHECK(signals == SIGPIPE);
+    FAILS(send(client, "x", 1, MSG_NOSIGNAL), EPIPE);
+    CHECK(signals == SIGPIPE);
+    signal(SIGPIPE, SIG_DFL);
+    close(server);
+    CHECK(read(client, buf, 1) == 0);
+    close(client);
+
+    // Broken off
+    client = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int result = connect(client, ADDRESS(to));
+    int why = errno;
+    CHECK(result == 0 || why == EINPROGRESS);
+    CHECK(ready(client, POLLOUT, 1000) == POLLOUT && get_number(client, SOL_SOCKET, SO_ERROR) == 0);
+    server = accept(listener, NULL, NULL);
+    struct linger hard = { 1, 0 };
+    CHECK(setsockopt(server, SOL_SOCKET, SO_LINGER, &hard, sizeof(hard)) == 0);
+    close(server);
+    CHECK(ready(client, POLLIN, 1000) & POLLERR);
+    FAILS(read(client, buf, 1), ECONNRESET);
+    CHECK(read(client, buf, 1) == 0);
+    close(client);
+    close(listener);
+
+    // Nobody there any more
+    client = socket(AF_INET, SOCK_STREAM, 0);
+    FAILS(connect(client, ADDRESS(to)), ECONNREFUSED);
+    close(client);
+
+    // Many at once
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listen(listener, 50) == 0);
+    to = local(port_of(listener));
+    int many[2][20], good = 0;
+    for (int i = 0; i < 20; i++) {
+        many[0][i] = socket(AF_INET, SOCK_STREAM, 0);
+        good += connect(many[0][i], ADDRESS(to)) == 0;
+    }
+    for (int i = 0; i < 20; i++) good += (many[1][i] = accept(listener, NULL, NULL)) >= 0;
+    for (int i = 0; i < 20; i++) good += write(many[0][i], &i, sizeof(i)) == sizeof(i);
+    for (int i = 0; i < 20; i++) {
+        int number = -1;
+        good += read(many[1][i], &number, sizeof(number)) == sizeof(number) && number == i;
+    }
+    CHECK(good == 80);
+    for (int i = 0; i < 20; i++) close(many[0][i]), close(many[1][i]);
+    close(listener);
+}
+
+static void test_udp(void) {
+    char buf[2000];
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = local(0), from;
+    CHECK(bind(b, ADDRESS(to)) == 0);
+    to = local(port_of(b));
+    FAILS(send(a, "x", 1, 0), EDESTADDRREQ);
+    CHECK(sendto(a, "one", 3, 0, ADDRESS(to)) == 3);
+    CHECK(sendto(a, "", 0, 0, ADDRESS(to)) == 0);
+    CHECK(sendto(a, "three", 5, 0, ADDRESS(to)) == 5);
+    socklen_t size = sizeof(from);
+    CHECK(recvfrom(b, buf, sizeof(buf), 0, (struct sockaddr *)&from, &size) == 3);
+    CHECK(size == sizeof(from) && ntohs(from.sin_port) == port_of(a));
+    CHECK(recv(b, buf, sizeof(buf), 0) == 0);
+    char part[2];
+    struct iovec v = { part, 2 };
+    struct msghdr message = { .msg_iov = &v, .msg_iovlen = 1 };
+    CHECK(recvmsg(b, &message, 0) == 2 && message.msg_flags & MSG_TRUNC);
+    FAILS(recv(b, buf, 1, MSG_DONTWAIT), EAGAIN);
+    static char big[65508];
+    memset(big, 'x', sizeof(big));
+    FAILS(sendto(a, big, sizeof(big), 0, ADDRESS(to)), EMSGSIZE);
+    CHECK(connect(a, ADDRESS(to)) == 0);
+    CHECK(send(a, big, 20000, 0) == 20000);
+    static char back[70000];
+    CHECK(recv(b, back, sizeof(back), 0) == 20000 && memcmp(back, big, 20000) == 0);
+    close(a);
+    close(b);
+
+    // ping ourselves
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    struct icmphdr request = { .type = ICMP_ECHO, .un.echo = { 7, 9 } }, answer = { 0 };
+    to = local(0);
+    CHECK(sendto(fd, &request, sizeof(request), 0, ADDRESS(to)) == sizeof(request));
+    CHECK(ready(fd, POLLIN, 1000) && recv(fd, &answer, sizeof(answer), 0) == sizeof(answer));
+    CHECK(answer.type == ICMP_ECHOREPLY && answer.un.echo.id == 7 && answer.un.echo.sequence == 9);
+    close(fd);
+}
+
+static void test_network(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 && errno == EAFNOSUPPORT) {
+        printf("There is no network in this kernel\n");
+        return;
+    }
+    close(fd);
+    printf("Network\n");
+    FAILS(socket(AF_INET6, SOCK_STREAM, 0), EAFNOSUPPORT);
+    int null = open("/dev/null", O_RDWR);
+    FAILS(listen(null, 1), ENOTSOCK);
+    close(null);
+    FAILS(listen(null, 1), EBADF);
+    test_tcp();
+    test_udp();
+
+    int pair[2];
+    char buf[10];
+    for (int type = 1; type <= 2; type++) {     // SOCK_STREAM and SOCK_DGRAM
+        CHECK(socketpair(AF_UNIX, type | SOCK_NONBLOCK, 0, pair) == 0);
+        CHECK(fcntl(pair[1], F_GETFL) == (O_RDWR | O_NONBLOCK));
+        CHECK(write(pair[0], "abc", 3) == 3 && ready(pair[1], POLLIN, 1000));
+        CHECK(read(pair[1], buf, 10) == 3);
+        CHECK(write(pair[1], "de", 2) == 2 && ready(pair[0], POLLIN, 1000));
+        CHECK(read(pair[0], buf, 10) == 2);
+        // As the input and output of another program
+        if (type == SOCK_STREAM) {
+            posix_spawn_file_actions_t actions;
+            pid_t pid;
+            int status;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, pair[1], 1);
+            CHECK(posix_spawn(&pid, "/bin/echo", &actions, NULL,
+                              (char *[]){ "echo", "through", NULL }, NULL) == 0);
+            CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+            CHECK(ready(pair[0], POLLIN, 1000) && read(pair[0], buf, 10) == 8);
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        close(pair[0]);
+        close(pair[1]);
+    }
+
+    struct addrinfo want = { .ai_socktype = SOCK_STREAM }, *found = NULL;
+    CHECK(getaddrinfo("localhost", "http", &want, &found) == 0 && found);
+    if (found) {
+        struct sockaddr_in *in = (void *)found->ai_addr;
+        CHECK(in->sin_port == htons(80) && in->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+        freeaddrinfo(found);
+    }
+}
+
 static void show_keys(void) {
     struct termios old, raw;
     if (tcgetattr(0, &old) != 0) {
@@ -501,6 +771,11 @@ int main(int argc, char *argv[]) {
         test_ctrl_c();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "network") == 0) {
+        test_network();
+        printf("%d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     printf("Text, numbers and memory\n");
     test_language();
     test_memory();
@@ -510,6 +785,7 @@ int main(int argc, char *argv[]) {
     printf("Programs, time and signals\n");
     test_programs();
     test_time_and_signals();
+    test_network();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

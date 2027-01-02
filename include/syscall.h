@@ -108,6 +108,30 @@
                         //   if that is more than size. ERR_NOT_FOUND if nobody has set it.
 #define SYS_NETINFO 45  // network_info(info): fills in a network_info_t. Returns 0.
 
+// Sockets. An address is ip << 16 | port, with the ip as in network_info_t. None of these calls waits. If
+// something takes time, they return ERR_WAIT, and wait_change() helps to know when to try again.
+// read(), write(), close(), fd_ready() and so on also work for a socket, and those two do wait.
+#define SYS_SOCKET  46  // open_socket(kind): SOCKET_... Returns a number for the socket, as open() does.
+#define SYS_BIND    47  // bind(fd, address): which address and port of this system it is for. 0 for the
+                        //   ip means any, and for the port, that the kernel chooses. Returns 0.
+#define SYS_CONNECT 48  // connect(fd, address): start to connect it. For TCP this gives ERR_WAIT, and
+                        //   socket_info() says what came out of it. For others, it only chooses
+                        //   who they send to and hear from, and returns 0.
+#define SYS_LISTEN  49  // listen(fd, backlog): others can connect to it now, and so many of them can
+                        //   wait for accept(). Returns 0.
+#define SYS_ACCEPT  50  // accept(fd): returns a number for the next connection
+#define SYS_SEND    51  // send(fd, buf, size, address): returns bytes sent, which can be less than size
+                        //   for TCP. address is 0 if the socket is connected.
+#define SYS_RECEIVE 52  // receive(fd, buf, size, info): returns bytes received. 0 means the end, but
+                        //   only for TCP. info is a receive_info_t.
+#define SYS_SOCKINFO 53 // socket_info(fd, info): fills in a socket_info_t. Returns 0.
+#define SYS_SOCKOPT 54  // socket_option(fd, option, value): changes a setting, SOCKET_... Returns 0. If
+                        //   value is below 0, it changes nothing and returns the setting.
+#define SYS_CHANGE  55  // wait_change(seen, ms): returns how often a pipe, a socket or the keyboard has
+                        //   changed, as soon as that isn't `seen` any more, or when the time is over. To
+                        //   wait for one of several things: call it with seen = -1, look at all
+                        //   of them, and if nothing is ready, call it with what it returned.
+
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
 #define ERR_ADDRESS         (-2)    // An address that isn't the process's own memory
@@ -135,6 +159,16 @@
 #define ERR_NO_POSITION     (-24)   // A pipe or the serial port has no position
 #define ERR_OTHER_DISK      (-25)   // Only a copy can go from the SD card to RAM or back
 #define ERR_NO_NETWORK      (-26)   // The kernel was built without it, or had no memory for it
+#define ERR_WAIT            (-27)   // Not yet. Try again later.
+#define ERR_REFUSED         (-28)   // Nobody listens at that port
+#define ERR_RESET           (-29)   // The other side has broken off the connection
+#define ERR_NO_ANSWER       (-30)   // The other side doesn't answer
+#define ERR_NO_ROUTE        (-31)   // No way to that address, such as without a cable
+#define ERR_ADDRESS_USED    (-32)   // Another socket has this port
+#define ERR_NO_ADDRESS      (-33)   // This system doesn't have that address
+#define ERR_NOT_CONNECTED   (-34)
+#define ERR_CONNECTED       (-35)   // It is already
+#define ERR_NOT_SOCKET      (-36)
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
@@ -159,6 +193,7 @@
 #define KIND_PIPE   2
 #define KIND_FOLDER 3
 #define KIND_NULL   4   // /dev/null: reading gives nothing, and what is written is gone
+#define KIND_SOCKET 5
 
 // These paths aren't in any folder, but open() and path_info() know them
 #define PATH_NULL   "/dev/null"
@@ -188,6 +223,40 @@
 // From fd_ready()
 #define READY_READ      1   // There is something, or the end
 #define READY_WRITE     2
+#define READY_ERROR     4   // Something went wrong with a socket, or nobody reads from a pipe
+#define READY_HANGUP    8   // Only for sockets: the connection is over, or there never was one
+
+// For open_socket()
+#define SOCKET_TCP      0
+#define SOCKET_UDP      1
+#define SOCKET_PING     2   // Sends and receives ICMP messages, without what is around them
+#define SOCKET_RAW_ICMP 3   // The same, but what it receives starts with the IP header
+
+// States of a socket
+#define SOCKET_IS_NEW           0
+#define SOCKET_IS_CONNECTING    1
+#define SOCKET_IS_CONNECTED     2   // Also after the other side has ended it
+#define SOCKET_IS_LISTENING     3
+#define SOCKET_IS_ENDED         4   // Connecting failed, or the connection broke
+
+// For socket_option(). 1 is on and 0 is off, if nothing else is said.
+#define SOCKET_REUSE        0   // bind() can take a port that was in use a moment ago
+#define SOCKET_NO_DELAY     1   // Send small pieces at once
+#define SOCKET_KEEP_ALIVE   2   // Notice if the other side is gone, even if nobody sends
+#define SOCKET_KEEP_IDLE    3   // For that: after how many quiet seconds to ask the first time,
+#define SOCKET_KEEP_EVERY   4   // after how many again,
+#define SOCKET_KEEP_COUNT   5   // and how many times
+#define SOCKET_ABORT        6   // close() breaks it off, and throws away what isn't sent yet
+#define SOCKET_TTL          7   // How many routers a packet can go through, 1 to 255
+#define SOCKET_OPTIONS      8
+// These two do something
+#define SOCKET_SHUT_DOWN    100 // value is SHUT_INPUT, SHUT_OUTPUT or both: that direction ends
+#define SOCKET_TAKE_ERROR   101 // Returns what went wrong, ERR_..., or 0. Then it forgets that.
+
+#define SHUT_INPUT          1
+#define SHUT_OUTPUT         2
+
+#define RECEIVE_PEEK        1   // For receive(): leave it there for the next time
 
 // Flags for spawn()
 #define SPAWN_KEYBOARD  1   // If we have the keyboard, the program gets it until it ends
@@ -314,6 +383,22 @@ typedef struct {
                                     // have these, that is the width. Use more to take
                                     // a part of a bigger picture.
 } screen_area_t;
+
+// For receive()
+typedef struct {
+    unsigned long flags;    // The program fills this in: RECEIVE_PEEK or 0
+    unsigned long from;     // Address of who has sent it
+    unsigned long size;     // How long the message was. What didn't fit is gone.
+} receive_info_t;
+
+// From socket_info()
+typedef struct {
+    unsigned long kind;     // SOCKET_TCP and so on
+    unsigned long state;    // SOCKET_IS_...
+    unsigned long local;    // Our address
+    unsigned long remote;   // And that of the other side, or 0
+    unsigned long readable; // Bytes that have arrived. For UDP and ICMP, of the first message.
+} socket_info_t;
 
 #ifndef USER_PROGRAM
 

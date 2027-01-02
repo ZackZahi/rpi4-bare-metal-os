@@ -170,6 +170,10 @@ int event_wait(event_t *event, unsigned int seen, unsigned int ms);
 void event_signal(event_t *event);
 void event_signal_locked(event_t *event);
 
+// Something has changed that a program could be waiting for: a pipe, a socket or a key. There is only
+// one of these for all, so whoever waits has to look if it was for them.
+extern event_t io_event;
+
 // Kill task by ID. Returns 0 = killed, 1 = it holds a mutex and will die as
 // soon as it unlocks it, ERR_NO_TASK, or ERR_NOT_ALLOWED: the kernel's own or the caller.
 int task_kill(unsigned int task_id);

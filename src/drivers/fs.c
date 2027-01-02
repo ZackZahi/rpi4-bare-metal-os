@@ -26,6 +26,7 @@
 #include "syscall.h"
 #include "vm.h"
 #include "pipe.h"
+#include "socket.h"
 #include "timer.h"
 
 _Static_assert(DIR_NAME_MAX == FS_NAME_MAX, "programs need room for a whole name");
@@ -505,6 +506,7 @@ static int add_file(fs_node_t *node, pipe_t *pipe, unsigned int flags) {
     file->users = 1;
     file->node = node;
     file->pipe = pipe;
+    file->socket = 0;
     file->device = KIND_SERIAL;
     file->offset = 0;
     file->flags = flags;
@@ -1087,6 +1089,14 @@ int fs_open_device(int kind, unsigned int flags) {
     return fd;
 }
 
+int fs_open_socket(struct socket *socket) {
+    mutex_lock(&fs_mutex);
+    int fd = add_file(0, 0, OPEN_READ | OPEN_WRITE);
+    if (fd >= 0) get_current_task()->files->file[fd]->socket = socket;
+    unlock();
+    return fd;
+}
+
 int fs_copy_fd(int fd, int to, int exact) {
     mutex_lock(&fs_mutex);      // For the same reason
     fs_files_t *files = get_current_task()->files;
@@ -1132,6 +1142,7 @@ void fs_close(fs_file_t *file) {
     spin_unlock_irqrestore(&node_lock, flags);
     if (!last) return;
     if (file->pipe) pipe_close(file->pipe, file->flags & OPEN_WRITE);
+    if (file->socket) socket_close(file->socket);
     kfree(file);
 }
 

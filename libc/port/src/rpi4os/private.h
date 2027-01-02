@@ -1,4 +1,4 @@
-// private.h - What syscall.c, terminal.c and signal.c share
+// private.h - What syscall.c, socket.c, terminal.c and signal.c share
 
 #include <features.h>
 #include "rpi4os_impl.h"
@@ -6,6 +6,24 @@
 #define PROCESS_TOP 0x10000000000UL	// PROCESS_END in the kernel's vm.h: where the stack ends
 
 #define os(n, a, b, c) rpi4os_call(n, (long)(a), (long)(b), (long)(c), 0)
+
+#define __RPI4OS_FDS 64			// How many files a program can have open
+
+// ---- syscall.c ----
+
+hidden long __rpi4os_kind(int fd);			// KIND_..., or -EBADF
+hidden int __rpi4os_nonblock(int fd);
+hidden void __rpi4os_set_flags(int fd, int nonblock, int close_on_exec);
+// Of what the kernel gave us (or its error), make a file number for the program (or an errno)
+hidden long __rpi4os_new_fd(long fd, int nonblock, int close_on_exec);
+
+// ---- socket.c ----
+
+// All calls that only sockets have, with Linux's numbers
+hidden long __rpi4os_socket_call(long n, long a, long b, long c, long d, long e, long f);
+hidden long __rpi4os_socket_read(int fd, void *buf, unsigned long size);
+hidden long __rpi4os_socket_write(int fd, const void *buf, unsigned long size);
+hidden void __rpi4os_socket_copied(int from, int to);
 
 // ---- signal.c ----
 

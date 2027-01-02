@@ -1,0 +1,17 @@
+If both sides have filled the other's window, each answered every ACK of the other with one of its own, for
+ever. In this system's connections to itself, that took no time in between, so everything stopped.
+
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -1893,8 +1893,9 @@
+     }
+   } else {
+     /* Segments with length 0 is taken care of here. Segments that
+-       fall out of the window are ACKed. */
+-    if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
++       fall out of the window are ACKed. Not those exactly at its end:
++       that is where a sender is that has filled the window. */
++    if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, pcb->rcv_nxt + pcb->rcv_wnd)) {
+       tcp_ack_now(pcb);
+     }
+   }

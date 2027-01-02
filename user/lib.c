@@ -215,6 +215,16 @@ const char *error_text(long error) {
         [-ERR_NO_POSITION]    = "only a file has a position",
         [-ERR_OTHER_DISK]     = "one is on the SD card and the other isn't, so it has to be copied",
         [-ERR_NO_NETWORK]     = "this system was built without the network",
+        [-ERR_WAIT]           = "that isn't possible yet",
+        [-ERR_REFUSED]        = "nobody listens at that port",
+        [-ERR_RESET]          = "the other side has broken off the connection",
+        [-ERR_NO_ANSWER]      = "the other side doesn't answer",
+        [-ERR_NO_ROUTE]       = "there is no way to that address",
+        [-ERR_ADDRESS_USED]   = "another program uses that port",
+        [-ERR_NO_ADDRESS]     = "this system doesn't have that address",
+        [-ERR_NOT_CONNECTED]  = "it isn't connected",
+        [-ERR_CONNECTED]      = "it is connected already",
+        [-ERR_NOT_SOCKET]     = "that is not a socket",
     };
     unsigned long i = -error;       // Huge if error isn't below 0
     return i > 0 && i < sizeof(texts) / sizeof(texts[0]) ? texts[i] : "unknown error";

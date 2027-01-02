@@ -26,7 +26,7 @@ int pipe_write(pipe_t *pipe, const void *data, unsigned long size);
 
 // For the fd_ready system call: would reading, or writing PIPE_PIECE bytes, have to wait?
 // Returns READY_...
-int pipe_ready(pipe_t *pipe);
+int pipe_ready(pipe_t *pipe, int writing_end);
 
 // Close one end, and free the pipe if the other one is closed already. Never
 // waits, so the scheduler can call it for a process that was killed.

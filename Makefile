@@ -147,6 +147,7 @@ $(PROGRAMS_TAR): $(USER_ELFS) $(C_ELFS) $(VIM_NEEDED) $(PYTHON_NEEDED)
 	mkdir -p $(ROOTFS)/etc
 	echo "root:x:0:0:root:/sd:/bin/sh" > $(ROOTFS)/etc/passwd
 	echo "root:x:0:" > $(ROOTFS)/etc/group
+	cp net/etc/hosts net/etc/services $(ROOTFS)/etc/
 ifneq ($(VIM_NEEDED),)
 	mkdir -p $(ROOTFS)/usr/share
 	cp -Rp $(VIM_FILES) $(ROOTFS)/usr/share/vim

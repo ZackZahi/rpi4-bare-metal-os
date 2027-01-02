@@ -102,6 +102,8 @@ static struct {
     task_t *waiter;     // Task in process_wait_foreground(), or 0
 } keyboard;
 
+event_t io_event;
+
 static unsigned long children_ended;    // Counts them, to know which one was first
 
 // What a dead process leaves behind. Freed after releasing scheduler_lock.

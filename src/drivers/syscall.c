@@ -22,6 +22,7 @@
 #include "pipe.h"
 #include "screen.h"
 #include "net.h"
+#include "socket.h"
 
 _Static_assert(SYSTEM_CORES == NUM_CORES, "programs need to see every core");
 
@@ -99,6 +100,7 @@ static fs_file_t *get_file(unsigned long fd) {
 static long sys_kind(unsigned long fd) {
     fs_file_t *file = get_file(fd);
     if (!file) return fd < FD_FILES ? KIND_SERIAL : ERR_NOT_OPEN;
+    if (file->socket) return KIND_SOCKET;
     if (!file->node) return file->pipe ? KIND_PIPE : file->device;
     return file->node->type == FS_DIR ? KIND_FOLDER : KIND_FILE;
 }
@@ -156,6 +158,19 @@ static long sys_close(unsigned long fd) {
     return 0;
 }
 
+// Programs that don't know that it is a socket expect to wait. Calls one of the two functions until it has
+// done something. Memory for what we send can come back without an event, so look again sometimes.
+static long wait_for_socket(socket_t *socket, int writing, unsigned long buf, unsigned long size) {
+    while (1) {
+        unsigned int seen = io_event.count;
+        receive_info_t info = { 0, 0, 0 };
+        long result = writing ? socket_send(socket, buf, size, 0)
+                              : socket_receive(socket, buf, size, &info);
+        if (result != ERR_WAIT) return result;
+        event_wait(&io_event, seen, 100);
+    }
+}
+
 static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
     fs_file_t *file = get_file(fd);
     if (file ? !(file->flags & OPEN_READ) : fd != FD_KEYBOARD) return ERR_NOT_OPEN;
@@ -163,6 +178,7 @@ static long sys_read(unsigned long fd, unsigned long buf, unsigned long size) {
     if (kind == KIND_SERIAL) return task_is_foreground() ? console_read(buf, size) : ERR_KEYBOARD;
     if (kind == KIND_FOLDER) return ERR_IS_FOLDER;
     if (size == 0 || kind == KIND_NULL) return 0;
+    if (kind == KIND_SOCKET) return wait_for_socket(file->socket, 0, buf, size);
     if (!file->pipe) return fs_read_open(file, buf, size);
 
     char piece[PIPE_PIECE];
@@ -200,6 +216,7 @@ static long sys_write(unsigned long fd, unsigned long buf, unsigned long size) {
             if (kind == KIND_SERIAL)    print_piece(piece, n);
             else if (kind == KIND_PIPE) result = pipe_write(file->pipe, piece, n);
             else if (kind == KIND_FILE) result = fs_write_open(file, piece, n);
+            else if (kind == KIND_SOCKET) result = wait_for_socket(file->socket, 1, buf + done, size - done);
         }
         // If a part was written, that is the result. The next call will give the error.
         if (result < 0) return done ? (long)done : result;
@@ -522,10 +539,57 @@ static long sys_read_folder(unsigned long fd, unsigned long user_entries, unsign
 static long sys_ready(unsigned long fd) {
     long kind = sys_kind(fd);
     if (kind < 0) return kind;
-    if (kind == KIND_PIPE) return pipe_ready(get_file(fd)->pipe);
+    if (kind == KIND_PIPE) {
+        fs_file_t *file = get_file(fd);
+        return pipe_ready(file->pipe, (file->flags & OPEN_WRITE) != 0);
+    }
+    if (kind == KIND_SOCKET) return socket_ready(get_file(fd)->socket);
     if (kind == KIND_SERIAL)
         return READY_WRITE | (task_is_foreground() && console_ready() ? READY_READ : 0);
     return READY_READ | READY_WRITE;
+}
+
+// ---- Sockets ----
+
+// All calls for one socket. a to c are the arguments after fd.
+static long sys_for_socket(unsigned long number, unsigned long fd, unsigned long a, unsigned long b,
+                           unsigned long c) {
+    long kind = sys_kind(fd);
+    if (kind != KIND_SOCKET) return kind < 0 ? kind : ERR_NOT_SOCKET;
+    socket_t *socket = get_file(fd)->socket;
+    // An address has 48 bits
+    unsigned long address = number == SYS_SEND ? c : number == SYS_BIND || number == SYS_CONNECT ? a : 0;
+    if (address >> 48) return ERR_ARGUMENT;
+    receive_info_t receive_info;
+    socket_info_t info;
+    long result;
+    switch (number) {
+        case SYS_BIND:    return socket_bind(socket, address);
+        case SYS_CONNECT: return socket_connect(socket, address);
+        case SYS_LISTEN:  return socket_listen(socket, a);
+        case SYS_ACCEPT:  return socket_accept(socket);
+        case SYS_SEND:    return socket_send(socket, a, b, address);
+        case SYS_RECEIVE:
+            if (vm_copy_from_user(&receive_info, c, sizeof(receive_info)) != 0) return ERR_ADDRESS;
+            if (receive_info.flags & ~RECEIVE_PEEK) return ERR_ARGUMENT;
+            receive_info.from = receive_info.size = 0;
+            result = socket_receive(socket, a, b, &receive_info);
+            if (result >= 0 && vm_copy_to_user(c, &receive_info, sizeof(receive_info)) != 0)
+                return ERR_ADDRESS;
+            return result;
+        case SYS_SOCKINFO:
+            result = socket_get_info(socket, &info);
+            return result ? result : vm_copy_to_user(a, &info, sizeof(info));
+        default:          return socket_option(socket, a, b);
+    }
+}
+
+static long sys_wait_change(unsigned long seen, unsigned long ms) {
+    unsigned int count = io_event.count;
+    const unsigned int positive = 0x7FFFFFFF;
+    if (ms > 3600000) ms = 3600000;     // A program can call it again
+    if ((count & positive) == seen) event_wait(&io_event, count, ms);
+    return io_event.count & positive;
 }
 
 // ---- Time and memory ----
@@ -617,6 +681,16 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_SETENV: return sys_set_environment(a, b);
         case SYS_GETENV: return sys_get_environment(a, b);
         case SYS_NETINFO: return sys_network_info(a);
+        case SYS_SOCKET: return socket_open(a);
+        case SYS_BIND:
+        case SYS_CONNECT:
+        case SYS_LISTEN:
+        case SYS_ACCEPT:
+        case SYS_SEND:
+        case SYS_RECEIVE:
+        case SYS_SOCKINFO:
+        case SYS_SOCKOPT: return sys_for_socket(number, a, b, c, d);
+        case SYS_CHANGE: return sys_wait_change(a, b);
         default:         return ERR_ARGUMENT;
     }
 }

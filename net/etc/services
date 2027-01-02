@@ -1,0 +1,31 @@
+# Names for ports: getservbyname(), and programs that are given "http" instead of 80
+echo		7/tcp
+echo		7/udp
+discard		9/tcp
+discard		9/udp
+daytime		13/tcp
+ftp-data	20/tcp
+ftp		21/tcp
+ssh		22/tcp
+telnet		23/tcp
+smtp		25/tcp		mail
+time		37/tcp
+domain		53/tcp
+domain		53/udp
+bootps		67/udp
+bootpc		68/udp
+tftp		69/udp
+http		80/tcp		www
+pop3		110/tcp
+ntp		123/udp
+imap2		143/tcp		imap
+snmp		161/udp
+ldap		389/tcp
+https		443/tcp
+syslog		514/udp
+submission	587/tcp
+imaps		993/tcp
+pop3s		995/tcp
+mysql		3306/tcp
+postgresql	5432/tcp
+http-alt	8080/tcp

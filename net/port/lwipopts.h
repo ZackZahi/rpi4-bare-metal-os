@@ -38,7 +38,7 @@ extern void *net_heap;
 #define PBUF_POOL_SIZE              512     // Received frames
 #define MEMP_NUM_PBUF               512
 #define MEMP_NUM_TCP_PCB            128     // Connections, also those that are just ending
-#define MEMP_NUM_TCP_PCB_LISTEN     32
+#define MEMP_NUM_TCP_PCB_LISTEN     64
 #define MEMP_NUM_UDP_PCB            64
 #define MEMP_NUM_RAW_PCB            16
 #define MEMP_NUM_TCP_SEG            4096

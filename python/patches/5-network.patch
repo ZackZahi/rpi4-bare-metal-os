@@ -1,0 +1,79 @@
+Network servers and asyncio without threads: the event loop calls what would run in a thread itself, such
+as looking up a name, and a "threading" server handles one request after the other.
+
+--- a/Lib/asyncio/base_events.py
++++ b/Lib/asyncio/base_events.py
+@@ -900,6 +900,14 @@
+             executor = self._default_executor
+             # Only check when the default executor is being used
+             self._check_default_executor()
++            if executor is None and sys.platform == 'rpi4os':
++                # There are no threads, so the loop has to wait for it
++                future = self.create_future()
++                try:
++                    future.set_result(func(*args))
++                except Exception as exc:
++                    future.set_exception(exc)
++                return future
+             if executor is None:
+                 executor = concurrent.futures.ThreadPoolExecutor(
+                     thread_name_prefix='asyncio'
+--- a/Lib/socketserver.py
++++ b/Lib/socketserver.py
+@@ -203,6 +203,8 @@
+         self.RequestHandlerClass = RequestHandlerClass
+         self.__is_shut_down = threading.Event()
+         self.__shutdown_request = False
++        self._selector = None       # Only while serve_forever() runs
++        self._waiting = set()       # Connections without a request so far
+ 
+     def server_activate(self):
+         """Called by constructor to activate the server.
+@@ -227,17 +229,27 @@
+             # times.
+             with _ServerSelector() as selector:
+                 selector.register(self, selectors.EVENT_READ)
++                self._selector = selector
+ 
+                 while not self.__shutdown_request:
+                     ready = selector.select(poll_interval)
+                     # bpo-35017: shutdown() called during select(), exit immediately.
+                     if self.__shutdown_request:
+                         break
+-                    if ready:
+-                        self._handle_request_noblock()
++                    for key, _ in ready:
++                        if key.fileobj is self:
++                            self._handle_request_noblock()
++                        else:
++                            # See ThreadingMixIn
++                            selector.unregister(key.fileobj)
++                            self._waiting.remove(key.fileobj)
++                            self.process_request_thread(key.fileobj, key.data)
+ 
+                     self.service_actions()
+         finally:
++            self._selector = None
++            while self._waiting:
++                self.shutdown_request(self._waiting.pop())
+             self.__shutdown_request = False
+             self.__is_shut_down.set()
+ 
+@@ -699,6 +711,17 @@
+ 
+     def process_request(self, request, client_address):
+         """Start a new thread to process the request."""
++        if sys.platform == 'rpi4os':
++            # There are no threads, so requests are handled one after the other.
++            # A browser may open a connection long before it asks for something.
++            # serve_forever() waits for that, so that others don't have to.
++            if self._selector and isinstance(request, socket.socket):
++                self._selector.register(request, selectors.EVENT_READ,
++                                        client_address)
++                self._waiting.add(request)
++            else:
++                self.process_request_thread(request, client_address)
++            return
+         if self.block_on_close:
+             vars(self).setdefault('_threads', _Threads())
+         t = threading.Thread(target = self.process_request_thread,

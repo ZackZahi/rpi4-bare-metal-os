@@ -202,6 +202,7 @@ static void receive_key(unsigned char c) {
         foreground_ctrl_c(c, c == CTRL_BACKSLASH, &rx_queue);
     else
         msgq_send_from_irq(&rx_queue, &c);
+    event_signal(&io_event);
 }
 
 // Emptying the FIFO is also what clears the interrupt. The lock is needed

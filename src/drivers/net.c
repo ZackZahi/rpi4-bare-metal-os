@@ -13,6 +13,7 @@
 #include "fs.h"
 #include "memory.h"
 #include "net_lock.h"
+#include "socket.h"
 #include "sync.h"
 #include "task.h"
 #include "timer.h"
@@ -23,6 +24,7 @@
 #include "lwip/dns.h"
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
+#include "lwip/priv/tcp_priv.h"
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
 
@@ -34,16 +36,21 @@ void *net_heap;
 static int works;
 static struct netif ethernet;
 static mutex_t net_mutex = MUTEX_INIT;
+int net_changed, net_full;
 static unsigned int current_adapter;        // From ethernet_status(). 0 = none.
 static unsigned int new_addresses, servers_written;     // How many there were
 
 void net_lock(void) {
     mutex_lock(&net_mutex);
+    socket_sweep();
 }
 
 void net_unlock(void) {
     netif_poll_all();
+    int changed = net_changed;
+    net_changed = 0;
     mutex_unlock(&net_mutex);
+    if (changed) event_signal(&io_event);
 }
 
 // ---- What lwIP needs ----
@@ -118,7 +125,10 @@ int atoi(const char *text) {
 static err_t send_frame(struct netif *netif, struct pbuf *frame) {
     if (frame->tot_len > ETHERNET_FRAME_MAX) return ERR_BUF;
     void *buffer = ethernet_send_buffer();
-    if (!buffer) return ERR_MEM;        // TCP tries again later
+    if (!buffer) {
+        net_full = current_adapter != 0;
+        return ERR_MEM;
+    }
     pbuf_copy_partial(frame, buffer, frame->tot_len, 0);
     ethernet_send(frame->tot_len);
     return ERR_OK;
@@ -199,12 +209,21 @@ static void write_servers(void) {
     servers_written = count;
 }
 
+// The adapter has sent some of what was waiting
+static void go_on_sending(void) {
+    if (!net_full || (current_adapter && !ethernet_send_buffer())) return;
+    net_full = 0;
+    net_changed = 1;
+    tcp_txnow();
+}
+
 static void net_loop(void) {
     while (1) {
         unsigned int seen = ethernet_event.count;
         net_lock();
         check_adapter();
         int more = receive_frames();
+        go_on_sending();
         sys_check_timeouts();
         unsigned int sleep = sys_timeouts_sleeptime();
         net_unlock();

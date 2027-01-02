@@ -10,4 +10,10 @@ void net_lock(void);
 // calls when a packet arrives
 void net_unlock(void);
 
+// Set this while holding it if programs should look again at their sockets. net_unlock() tells them.
+extern int net_changed;
+
+// There was no room for a frame, and nothing has been sent since
+extern int net_full;
+
 #endif // NET_LOCK_H

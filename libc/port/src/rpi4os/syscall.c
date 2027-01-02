@@ -9,8 +9,9 @@
 //   - The settings of the terminal (tcsetattr), and editing a line if those aren't the usual
 //     ones: see terminal.c
 //   - Signals, which a program can only get from itself and from Ctrl+C: see signal.c
+//   - Waiting for the network: see socket.c
 //
-// What isn't there at all gives -ENOSYS: threads, fork(), sockets.
+// What isn't there at all gives -ENOSYS: threads, fork().
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -29,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysinfo.h>
@@ -42,7 +44,7 @@
 #include "futex.h"
 #include "private.h"
 
-#define FDS 64
+#define FDS __RPI4OS_FDS
 
 static struct {
 	unsigned char keep;		// FD_CLOEXEC was turned off. That changes nothing, because
@@ -67,6 +69,11 @@ long __rpi4os_result(long result)
 		[-ERR_NO_TASK] = ESRCH,         [-ERR_NOT_ALLOWED] = EPERM,
 		[-ERR_SCREEN] = ENODEV,         [-ERR_NO_POSITION] = ESPIPE,
 		[-ERR_OTHER_DISK] = EXDEV,      [-ERR_NO_NETWORK] = EAFNOSUPPORT,
+		[-ERR_WAIT] = EAGAIN,           [-ERR_REFUSED] = ECONNREFUSED,
+		[-ERR_RESET] = ECONNRESET,      [-ERR_NO_ANSWER] = ETIMEDOUT,
+		[-ERR_NO_ROUTE] = ENETUNREACH,  [-ERR_ADDRESS_USED] = EADDRINUSE,
+		[-ERR_NO_ADDRESS] = EADDRNOTAVAIL, [-ERR_NOT_CONNECTED] = ENOTCONN,
+		[-ERR_CONNECTED] = EISCONN,     [-ERR_NOT_SOCKET] = ENOTSOCK,
 	};
 	if (result >= 0) return result;
 	return -result < (long)sizeof errors ? -errors[-result] : -EIO;
@@ -103,6 +110,24 @@ static long give(long fd)
 	return fd;
 }
 
+// What socket.c needs to know about file numbers
+int __rpi4os_nonblock(int fd) { return flags[fd].nonblock; }
+
+long __rpi4os_kind(int fd) { return is_open(fd) ? os(SYS_KIND, fd, 0, 0) : -EBADF; }
+
+void __rpi4os_set_flags(int fd, int nonblock, int close_on_exec)
+{
+	flags[fd].nonblock = nonblock != 0;
+	flags[fd].keep = !close_on_exec;
+}
+
+long __rpi4os_new_fd(long fd, int nonblock, int close_on_exec)
+{
+	fd = give(fd);
+	if (fd >= 0) __rpi4os_set_flags(fd, nonblock, close_on_exec);
+	return fd;
+}
+
 static long do_close(int fd)
 {
 	if (!is_open(fd)) return -EBADF;
@@ -131,6 +156,7 @@ static long copy_fd(int fd, int to, int exact, int keep)
 	new_fd(result);
 	flags[result].nonblock = nonblock;
 	flags[result].keep = keep;
+	__rpi4os_socket_copied(fd, result);
 	return result;
 }
 
@@ -177,6 +203,11 @@ static long do_ioctl(int fd, int request, void *argument)
 	case FIONBIO: flags[fd].nonblock = *(int *)argument != 0; return 0;
 	case FIOCLEX:
 	case FIONCLEX: flags[fd].keep = request == FIONCLEX; return 0;
+	}
+	socket_info_t info;
+	if (request == FIONREAD && os(SYS_SOCKINFO, fd, &info, 0) == 0) {
+		*(int *)argument = info.readable;
+		return 0;
 	}
 	return __rpi4os_ioctl(fd, request, argument);	// The rest is for terminals
 }
@@ -256,6 +287,7 @@ static long fill_stat(long result, const file_info_t *info, struct kstat *st)
 	static const unsigned modes[] = {
 		[KIND_SERIAL] = S_IFCHR | 0620, [KIND_FILE] = S_IFREG | 0755, [KIND_PIPE] = S_IFIFO | 0600,
 		[KIND_FOLDER] = S_IFDIR | 0755, [KIND_NULL] = S_IFCHR | 0666,
+		[KIND_SOCKET] = S_IFSOCK | 0777,
 	};
 	if (result < 0) return ok(result);
 	memset(st, 0, sizeof *st);
@@ -413,6 +445,7 @@ static long do_read(int fd, void *buf, size_t size)
 	long kind = os(SYS_KIND, fd, 0, 0);
 	if (kind == KIND_SERIAL && (status_flags(fd) & O_ACCMODE) != O_WRONLY)
 		return __rpi4os_terminal_read(fd, buf, size, flags[fd].nonblock);
+	if (kind == KIND_SOCKET) return __rpi4os_socket_read(fd, buf, size);
 	if (kind == KIND_PIPE && flags[fd].nonblock && !(os(SYS_READY, fd, 0, 0) & READY_READ))
 		return -EAGAIN;
 	return ok(os(SYS_READ, fd, buf, size));
@@ -421,9 +454,11 @@ static long do_read(int fd, void *buf, size_t size)
 static long do_write(int fd, const void *buf, size_t size)
 {
 	if (!is_open(fd)) return -EBADF;
+	long kind = os(SYS_KIND, fd, 0, 0);
+	if (kind == KIND_SOCKET) return __rpi4os_socket_write(fd, buf, size);
 	// A program that never reads should notice Ctrl+C too
 	if (__rpi4os_interrupted()) return -EINTR;
-	if (flags[fd].nonblock && os(SYS_KIND, fd, 0, 0) == KIND_PIPE) {
+	if (flags[fd].nonblock && kind == KIND_PIPE) {
 		if (!(os(SYS_READY, fd, 0, 0) & READY_WRITE)) return -EAGAIN;
 		if (size > 512) size = 512;	// That much surely fits
 	}
@@ -432,9 +467,17 @@ static long do_write(int fd, const void *buf, size_t size)
 	return ok(result);
 }
 
+// For a socket, the pieces are one message
+static long socket_pieces(long n, int fd, const struct iovec *v, int count)
+{
+	struct msghdr message = { .msg_iov = (void *)v, .msg_iovlen = count };
+	return __rpi4os_socket_call(n, fd, (long)&message, 0, 0, 0, 0);
+}
+
 static long do_readv(int fd, const struct iovec *v, int count)
 {
 	long done = 0;
+	if (__rpi4os_kind(fd) == KIND_SOCKET) return socket_pieces(SYS_recvmsg, fd, v, count);
 	for (int i = 0; i < count; i++) {
 		if (!v[i].iov_len) continue;
 		// After the first bytes, don't wait for more
@@ -452,6 +495,7 @@ static long do_writev(int fd, const struct iovec *v, int count)
 	// Small pieces in one go, so that a line doesn't get mixed with what others print
 	char together[512];
 	size_t total = 0;
+	if (__rpi4os_kind(fd) == KIND_SOCKET) return socket_pieces(SYS_sendmsg, fd, v, count);
 	for (int i = 0; i < count; i++) total += v[i].iov_len;
 	if (total <= sizeof together) {
 		size_t n = 0;
@@ -541,6 +585,8 @@ static int poll_once(struct pollfd *fds, nfds_t count)
 				ready |= READY_READ;
 			if (ready & READY_READ) fds[i].revents |= fds[i].events & (POLLIN | POLLRDNORM);
 			if (ready & READY_WRITE) fds[i].revents |= fds[i].events & (POLLOUT | POLLWRNORM);
+			if (ready & READY_ERROR) fds[i].revents |= POLLERR;
+			if (ready & READY_HANGUP) fds[i].revents |= POLLHUP;
 		}
 		found += fds[i].revents != 0;
 	}
@@ -549,15 +595,15 @@ static int poll_once(struct pollfd *fds, nfds_t count)
 
 static long do_poll(struct pollfd *fds, nfds_t count, const struct timespec *ts, const unsigned long *mask)
 {
-	// The kernel can't wait for several things at once, so look again and again. First
-	// after 1 ms and then less often, up to every 10.
-	long until = deadline(ts), pause = 1000, result;
+	long until = deadline(ts), seen = os(SYS_CHANGE, -1, 0, 0), result;
 	unsigned long old = __rpi4os_set_mask(mask ? *mask : __rpi4os_mask());
 	while (1) {
 		if (__rpi4os_interrupted()) { result = -EINTR; break; }
 		if ((result = poll_once(fds, count)) != 0) break;
-		if (nap(until, pause)) break;
-		if (pause < 10000) pause += 1000;
+		long left = until - uptime();
+		if (left <= 0) break;
+		// Until something changes. Not everything is announced, so not for longer than this.
+		seen = os(SYS_CHANGE, seen, left < 100000 ? (left + 999) / 1000 : 100, 0);
 	}
 	if (mask) __rpi4os_set_mask(old);
 	return result;
@@ -581,8 +627,10 @@ static long do_select(int count, fd_set *r, fd_set *w, fd_set *e, const struct t
 	if (e) FD_ZERO(e);
 	int bits = 0;
 	for (int i = 0; i < used; i++) {
-		if (fds[i].revents & POLLIN) { FD_SET(fds[i].fd, r); bits++; }
-		if (fds[i].revents & POLLOUT) { FD_SET(fds[i].fd, w); bits++; }
+		// If the connection is gone, reading and writing don't wait either
+		int got = fds[i].revents, want = fds[i].events;
+		if (want & POLLIN && got & (POLLIN | POLLERR | POLLHUP)) { FD_SET(fds[i].fd, r); bits++; }
+		if (want & POLLOUT && got & (POLLOUT | POLLERR)) { FD_SET(fds[i].fd, w); bits++; }
 	}
 	return bits;
 }
@@ -1057,10 +1105,8 @@ static long do_call(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_sysinfo:    return do_sysinfo((void *)a);
 	case SYS_getrandom:  return do_random((void *)a, b);
 	case SYS_sched_getaffinity: return do_affinity(b, (void *)c);
-	case SYS_socket:
-	case SYS_socketpair: return -EAFNOSUPPORT;
 	}
-	return -ENOSYS;
+	return __rpi4os_socket_call(n, a, b, c, d, e, f);
 }
 
 long __rpi4os_syscall(long n, long a, long b, long c, long d, long e, long f)

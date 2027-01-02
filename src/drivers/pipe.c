@@ -28,6 +28,7 @@ static void wake_all(task_queue_t *queue) {
     task_t *task;
     while ((task = sched_dequeue(queue)))
         sched_wake(task);
+    event_signal_locked(&io_event);
 }
 
 pipe_t *pipe_create(void) {
@@ -82,10 +83,14 @@ int pipe_write(pipe_t *pipe, const void *data, unsigned long size) {
     }
 }
 
-int pipe_ready(pipe_t *pipe) {
+int pipe_ready(pipe_t *pipe, int writing_end) {
     unsigned long flags = spin_lock_irqsave(&scheduler_lock);
-    int ready = (pipe->count > 0 || !pipe->write_open ? READY_READ : 0) |
-                (PIPE_SIZE - pipe->count >= PIPE_PIECE || !pipe->read_open ? READY_WRITE : 0);
+    int ready;
+    if (writing_end)
+        ready = !pipe->read_open ? READY_WRITE | READY_ERROR :
+                PIPE_SIZE - pipe->count >= PIPE_PIECE ? READY_WRITE : 0;
+    else
+        ready = pipe->count > 0 || !pipe->write_open ? READY_READ : 0;
     spin_unlock_irqrestore(&scheduler_lock, flags);
     return ready;
 }
