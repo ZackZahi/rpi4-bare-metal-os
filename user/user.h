@@ -65,6 +65,9 @@ static inline int try_key(void)              { return syscall(SYS_READKEY, KEY_N
 static inline int system_info(system_info_t *info) {
     return syscall(SYS_INFO, (long)info, 0, 0);
 }
+static inline int network_info(network_info_t *info) {
+    return syscall(SYS_NETINFO, (long)info, 0, 0);
+}
 static inline int disk_info(disk_info_t *info) {
     return syscall(SYS_DISK, (long)info, 0, 0);
 }

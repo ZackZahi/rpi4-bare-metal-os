@@ -15,6 +15,7 @@
 #include "screen.h"
 #include "usb.h"
 #include "usb_host.h"
+#include "net.h"
 
 static volatile int scheduler_enabled = 0;
 
@@ -256,6 +257,7 @@ void kernel_main(void) {
 
     mount_card();
     usb_init();
+    net_init();
 
     uart_puts("\nReady!\n");
     while (1) {

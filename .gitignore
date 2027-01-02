@@ -9,6 +9,10 @@ programs.tar
 libc/build/
 libc/musl-*.tar.gz*
 
+# The network library (net/lwip.mk)
+net/build/
+net/lwip-*.tar.gz*
+
 # The editor (vim/vim.mk)
 vim/build/
 vim/vim-*.tar.gz*

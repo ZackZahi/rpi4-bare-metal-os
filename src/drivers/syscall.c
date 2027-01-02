@@ -21,6 +21,7 @@
 #include "smp.h"
 #include "pipe.h"
 #include "screen.h"
+#include "net.h"
 
 _Static_assert(SYSTEM_CORES == NUM_CORES, "programs need to see every core");
 
@@ -416,6 +417,13 @@ static long sys_disk(unsigned long user_info) {
     return vm_copy_to_user(user_info, &info, sizeof(info));
 }
 
+static long sys_network_info(unsigned long user_info) {
+    network_info_t info;
+    int error = net_get_info(&info);
+    if (error) return error;
+    return vm_copy_to_user(user_info, &info, sizeof(info));
+}
+
 static long sys_screen(unsigned long user_info) {
     screen_info_t info;
     int error = screen_get_info(&info);
@@ -608,6 +616,7 @@ static long do_syscall(unsigned long number, unsigned long a, unsigned long b, u
         case SYS_ONCTRLC: return sys_on_ctrl_c(a);
         case SYS_SETENV: return sys_set_environment(a, b);
         case SYS_GETENV: return sys_get_environment(a, b);
+        case SYS_NETINFO: return sys_network_info(a);
         default:         return ERR_ARGUMENT;
     }
 }

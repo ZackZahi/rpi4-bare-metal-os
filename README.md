@@ -25,6 +25,7 @@ A bare-metal operating system for Raspberry Pi 4, developed and tested in QEMU.
 * ✅ **Screen on HDMI** — shows the same text as the serial port, and programs can draw on it
 * ✅ **USB keyboard** — types in the shell and in programs, next to the serial port. It can be plugged in at any time, also into a hub
 * ✅ **USB network adapter** — sends and receives Ethernet frames
+* ✅ **TCP/IP** — gets an address from the network (DHCP) and answers `ping`, with the library lwIP
 * ✅ **Clock** — files have dates. QEMU gets the time from your computer
 * ✅ **UART driver** — PL011 at 115200 baud, with interrupt-driven input
 * ✅ **GIC-400 + ARM Local Peripherals** — per-core interrupt routing
@@ -47,6 +48,8 @@ The first `make` downloads the C library (1MB) from musl.libc.org with `curl`, c
 It also downloads vim (20MB) from github.com, and builds that in a minute or two. Use `make -j8` to have your computer do 8 files at a time. `make VIM=no` leaves it out. It uses `python3` too.
 
 And it downloads Python (35MB) and zlib from github.com. That takes the longest, about 5 minutes with 4 files at a time. It builds Python twice: first a small one for your computer, which compiles the standard library, and then the one for the Pi. `make PYTHON=no` leaves it out.
+
+The network library, lwIP (1MB), comes from github.com too. `make NETWORK=no` builds the OS without it.
 
 ## Project Structure
 
@@ -75,6 +78,8 @@ rpi4-bare-metal-os/
 │       ├── dwc2.c         - USB controller driver
 │       ├── keyboard.c     - Turns the keys of a USB keyboard into characters
 │       ├── usb_net.c      - USB network adapters
+│       ├── net.c          - The network: gives frames to lwIP, and gets an address
+│       ├── net_none.c     - Instead of that, for `make NETWORK=no`
 │       ├── mmu.c           - MMU with identity-mapped page tables
 │       ├── vm.c            - Private memory for processes (page tables, 4KB pages)
 │       ├── elf.c           - Loads ELF programs into a process's memory
@@ -116,6 +121,7 @@ rpi4-bare-metal-os/
 │   ├── usb_host.h
 │   ├── usb_net.h
 │   ├── ethernet.h         - What a driver for a network adapter offers
+│   ├── net.h, net_lock.h
 │   ├── keyboard.h
 │   ├── mmu.h
 │   ├── vm.h
@@ -133,6 +139,9 @@ rpi4-bare-metal-os/
 │   ├── port/               - What musl needs for this OS. These files go over musl's own
 │   ├── patches/            - Corrections from musl's authors since the release, and a faster malloc()
 │   └── program.ld          - Linker script for programs with the C library
+├── net/
+│   ├── lwip.mk             - Gets and builds lwIP, in net/build/
+│   └── port/               - Which parts of it we use, and what it needs from this OS
 ├── vim/
 │   ├── vim.mk              - Gets and builds vim, in vim/build/
 │   ├── port/, patches/     - What vim needs for this OS
@@ -190,6 +199,8 @@ Looking for an SD card...
   In /sd: 62 MB free of 62 MB
 Looking for USB devices...
   Found 1 keyboard and a network adapter
+Asking the network for an address...
+  10.0.2.15
 
 Ready!
 Type 'help' for commands. Tab completes them, and Up/Down shows earlier ones.
@@ -203,7 +214,21 @@ QEMU also opens a window. That is the screen, and it shows the same text. You ca
 
 ## Network
 
-`make run` also gives QEMU a USB network adapter. QEMU makes a small network for it, with your computer as the router.
+`make run` also gives QEMU a USB network adapter. QEMU makes a small network for it, with your computer as the router. The OS asks for an address at boot, and `net` shows it:
+
+```
+rpi4:/> net
+Adapter       52:54:00:12:34:57
+Received      2 frames, 1180 bytes
+Sent          3 frames, 742 bytes
+Address       10.0.2.15
+Network mask  255.255.255.0
+Router        10.0.2.2
+Name server   10.0.2.3
+```
+
+If the adapter is plugged in later, it gets an address then. With `make run`, your computer can't `ping` that address, because the network is inside QEMU.
+
 
 * **On a Pi 4**, the driver is for an adapter on the USB-C port, like the [USB keyboard](#usb-keyboard). Together they need a hub. The adapter has to know the standard "CDC Ethernet" (ECM). It hasn't been tried on a real board yet. There is no driver for the Pi's own network port: that is another chip, which QEMU doesn't have. It would have to offer the functions in `include/ethernet.h`
 * **Ports** — port 8000 of your computer leads to port 8000 in the OS. If something else uses that on your computer, QEMU doesn't start. Then use another one: `make run PORT=8001`, or `make run PORT=` for none
@@ -378,6 +403,7 @@ There are no variables, `if` or loops yet.
 | `date [YEAR-MONTH-DAY HOUR:MINUTE]` | Show the date and time, or set them, in UTC |
 | `mem` | Memory statistics |
 | `disk` | How much room there is on the SD card |
+| `net` | The address, the adapter, and how much it has sent and received |
 | `cpus` | What each core is doing |
 | `top` | Live list of tasks (any key to stop) |
 | `sh` | Another shell inside this one, until `exit` |
@@ -572,6 +598,14 @@ Three parts work on top of each other:
 A kernel task does this. It asks the keyboards for news 100 times per second, because USB devices can't speak up by themselves. For frames that would be too slow, so there the controller asks the adapter all the time, and raises an interrupt (GIC 105) when a frame has arrived or is sent.
 
 QEMU only sends 250KB per second if a frame goes in a transfer of its real size. So for QEMU's adapter, the driver makes frames a little longer than they should be, which is 40 times faster.
+
+### The Network
+
+[lwIP](https://savannah.nongnu.org/projects/lwip/) 2.2.1 (BSD license) does what every system on the internet does in the same way: ARP, IP, ICMP, UDP, TCP and DHCP. It is a part of the kernel. Its memory is 4MB that it gets at boot.
+
+* **One lock** — lwIP is made for one thread. `net_lock()` is a mutex, and everything that uses lwIP is between that and `net_unlock()`
+* **The "net" task** — takes the frames that `ethernet.h` has, gives them to lwIP, and lets it do what is due, such as sending something again. It is an urgent task, so `ping` gets an answer within milliseconds even if all cores are busy
+* **Names** — the servers that turn names into addresses come from DHCP too. They are written to `/etc/resolv.conf`, where C libraries look for them
 
 ### The SD Card
 

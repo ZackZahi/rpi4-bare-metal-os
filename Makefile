@@ -49,6 +49,17 @@ OBJS = $(BUILD_DIR)/boot.o \
        $(BUILD_DIR)/smp.o \
        $(BUILD_DIR)/smp_entry.o
 
+# The network (see net/lwip.mk). The first time, `make` has to download the library for it.
+# `make NETWORK=no` leaves it out.
+NETWORK = yes
+.DEFAULT_GOAL = all
+include net/lwip.mk
+ifeq ($(NETWORK),yes)
+OBJS += $(NET_OBJS) $(LWIP_OBJS)
+else
+OBJS += $(BUILD_DIR)/net_none.o
+endif
+
 # Programs that run in user mode: every .c file in user/, except the library. A program
 # only gets those parts of the library that it uses, so one without malloc() stays small.
 # Each is linked on its own. They go in programs.tar, not in the kernel: it is
@@ -62,7 +73,6 @@ USER_ELFS = $(USER_PROGRAMS:%=$(USER_BUILD)/%.elf)
 # Programs with the whole C library (see libc/libc.mk): every .c file in programs/. The first
 # time, `make` has to download that library. `make C_LIBRARY=no` leaves these out.
 C_LIBRARY = yes
-.DEFAULT_GOAL = all
 include libc/libc.mk
 
 C_DIR = programs
@@ -106,6 +116,9 @@ $(BUILD_DIR)/%.o: $(DRIVER_DIR)/%.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.S | $(BUILD_DIR)
 	$(ARMGNU)-gcc $(ASMFLAGS) -c $< -o $@
+
+$(NET_OBJS): $(BUILD_DIR)/%.o: $(DRIVER_DIR)/%.c $(LWIP_READY) $(LWIP_PORT) | $(BUILD_DIR)
+	$(ARMGNU)-gcc $(KERNEL_CFLAGS) $(LWIP_INCLUDES) -c $< -o $@
 
 $(USER_BUILD)/%.o: $(USER_DIR)/%.c | $(USER_BUILD)
 	$(ARMGNU)-gcc $(USER_CFLAGS) -c $< -o $@

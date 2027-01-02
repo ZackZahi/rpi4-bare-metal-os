@@ -106,6 +106,7 @@
                         //   NAME=VALUE there, each with a 0 at the end. Returns 0.
 #define SYS_GETENV  44  // get_environment(buf, size): copies that to buf. Returns how long it is, even
                         //   if that is more than size. ERR_NOT_FOUND if nobody has set it.
+#define SYS_NETINFO 45  // network_info(info): fills in a network_info_t. Returns 0.
 
 // What went wrong. error_text() in user/lib.c has a text for each.
 #define ERR_ARGUMENT        (-1)    // No such call, or an argument that makes no sense
@@ -133,6 +134,7 @@
 #define ERR_SCREEN          (-23)   // There is no screen
 #define ERR_NO_POSITION     (-24)   // A pipe or the serial port has no position
 #define ERR_OTHER_DISK      (-25)   // Only a copy can go from the SD card to RAM or back
+#define ERR_NO_NETWORK      (-26)   // The kernel was built without it, or had no memory for it
 
 // Ctrl+C as a key, for a process that used catch_ctrl_c(). read_key() returns this.
 // read() throws away what the user had typed and returns an empty line. Ctrl+\ stops
@@ -279,6 +281,23 @@ typedef struct {
     unsigned long size;
     unsigned long free;
 } disk_info_t;
+
+// The network, from network_info(). An address such as 10.0.2.15 is the number 0x0A00020F here, and 0
+// means that there is none.
+#define NAME_SERVERS 2
+
+typedef struct {
+    unsigned int adapter;           // Is there an adapter?
+    unsigned int link;              // And does it have a cable?
+    unsigned char mac[6];           // The adapter's own address
+    unsigned int ip;
+    unsigned int mask;              // Who is in the same network: those with the same bits here
+    unsigned int router;            // The way to everyone else
+    unsigned int name_server[NAME_SERVERS];
+    unsigned long received, sent;   // Frames
+    unsigned long received_bytes, sent_bytes;
+    unsigned long errors;
+} network_info_t;
 
 // The screen, from screen_info(). Text uses the same screen.
 typedef struct {

@@ -66,7 +66,7 @@ long __rpi4os_result(long result)
 		[-ERR_NOT_PROGRAM] = ENOEXEC,   [-ERR_TOO_MANY_TASKS] = EAGAIN,
 		[-ERR_NO_TASK] = ESRCH,         [-ERR_NOT_ALLOWED] = EPERM,
 		[-ERR_SCREEN] = ENODEV,         [-ERR_NO_POSITION] = ESPIPE,
-		[-ERR_OTHER_DISK] = EXDEV,
+		[-ERR_OTHER_DISK] = EXDEV,      [-ERR_NO_NETWORK] = EAFNOSUPPORT,
 	};
 	if (result >= 0) return result;
 	return -result < (long)sizeof errors ? -errors[-result] : -EIO;
